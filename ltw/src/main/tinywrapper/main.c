@@ -472,7 +472,7 @@ void glGetIntegerv(GLenum pname, GLint* data) {
             return;
 		case GL_CONTEXT_PROFILE_MASK:
 			// LTW is always core profile, unless compatibility is requested
-			*data = ffp_compat_enabled() ? (GLint)ffp_get_profile_mask() : GL_CONTEXT_CORE_PROFILE_BIT;
+			*data = (GLint)ffp_get_profile_mask();
 			return;
         default:
             es3_functions.glGetIntegerv(pname, data);

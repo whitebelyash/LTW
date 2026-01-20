@@ -1876,6 +1876,7 @@ void glMultiTexCoord1fv(GLenum target, const GLfloat* v) { glMultiTexCoord1f(tar
 void glMultiTexCoord2fv(GLenum target, const GLfloat* v) { glMultiTexCoord2f(target, v[0], v[1]); }
 void glMultiTexCoord3fv(GLenum target, const GLfloat* v) { glMultiTexCoord3f(target, v[0], v[1], v[2]); }
 void glMultiTexCoord4fv(GLenum target, const GLfloat* v) { glMultiTexCoord4f(target, v[0], v[1], v[2], v[3]); }
+void glMultiTexCoord1d(GLenum target, GLdouble x) { glMultiTexCoord1f(target, (float)x); }
 void glMultiTexCoord2d(GLenum target, GLdouble x, GLdouble y) { glMultiTexCoord2f(target, (float)x, (float)y); }
 void glMultiTexCoord3d(GLenum target, GLdouble x, GLdouble y, GLdouble z) { glMultiTexCoord3f(target, (float)x, (float)y, (float)z); }
 void glMultiTexCoord4d(GLenum target, GLdouble x, GLdouble y, GLdouble z, GLdouble w) { glMultiTexCoord4f(target, (float)x, (float)y, (float)z, (float)w); }
@@ -1888,6 +1889,8 @@ void glSecondaryColor3f(GLfloat r, GLfloat g, GLfloat b) {
     c->state.current_secondary[0] = r; c->state.current_secondary[1] = g; c->state.current_secondary[2] = b;
 }
 void glSecondaryColor3fv(const GLfloat* v) { glSecondaryColor3f(v[0], v[1], v[2]); }
+void glSecondaryColor3b(GLbyte r, GLbyte g, GLbyte b) { glSecondaryColor3f(r / 127.0f, g / 127.0f, b / 127.0f); }
+void glSecondaryColor3d(GLdouble r, GLdouble g, GLdouble b) { glSecondaryColor3f((float)r, (float)g, (float)b); }
 void glSecondaryColor3ub(GLubyte r, GLubyte g, GLubyte b) { glSecondaryColor3f(r / 255.0f, g / 255.0f, b / 255.0f); }
 void glSecondaryColor3ubv(const GLubyte* v) { glSecondaryColor3ub(v[0], v[1], v[2]); }
 
