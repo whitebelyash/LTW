@@ -58,17 +58,255 @@
 #define FFP_LOC_FOGCOORD   4
 #define FFP_LOC_TEXCOORD0  5 /* + unit */
 
+/* Set LTW_TRACE_FFP=1 to dump the fixed-function draw path. */
+static bool trace_ffp = false;
+static int trace_draws_left = 0;
+
+static bool ffp_trace_on(void) {
+    if (trace_ffp) return true;
+    if (!env_istrue("LTW_TRACE_FFP")) return false;
+    trace_ffp = true;
+    trace_draws_left = 8;
+    printf("LTW-FFP: trace enabled\n");
+    fflush(stdout);
+    return true;
+}
+
+/* stdout is fully buffered while the launcher captures it, so a sparse trace
+ * would otherwise sit in the buffer and be lost when the process is killed. */
+#define FFP_TRACE(...) do { printf(__VA_ARGS__); fflush(stdout); } while (0)
+
+static unsigned long ffp_draw_count = 0;
+static int trace_nocolor_left = 20;
+static int trace_lit_left = 20;
+static const char* ffp_err_where = "";
+/* Set by whichever entry point is drawing, so the trace can tell the array,
+ * indexed and immediate paths apart. */
+static GLenum ffp_entry_mode = 0;
+static GLsizei ffp_entry_count = 0;
+static const char* ffp_entry = "?";
+static GLenum ffp_err_last = GL_NO_ERROR;
+
+/* Reports real driver errors, which the LIBGL_NOERROR override hides from the
+ * application. One report per (call site, error code) pair. */
+static void ffp_trace_err(const char* where) {
+    GLenum err;
+    if (!trace_ffp) return;
+    err = es3_functions.glGetError();
+    if (err == GL_NO_ERROR) return;
+    if (err == ffp_err_last && strcmp(where, ffp_err_where) == 0) return;
+    ffp_err_last = err;
+    ffp_err_where = where;
+    FFP_TRACE("LTW-FFP: GL ERROR 0x%04x at [%s] (draw #%lu)\n", err, where, ffp_draw_count);
+}
+
+/* Clears errors queued by earlier work so that the next check only reports
+ * what the draw itself produced. */
+static void ffp_trace_drain(void) {
+    if (!trace_ffp) return;
+    for (int i = 0; i < 64; i++) {
+        if (es3_functions.glGetError() == GL_NO_ERROR) return;
+    }
+}
+
+/* Confirms the FFP program really is current before the draw is issued. */
+static void ffp_trace_current_program(GLuint want) {
+    GLint cur = 0;
+    if (!trace_ffp) return;
+    es3_functions.glGetIntegerv(GL_CURRENT_PROGRAM, &cur);
+    if ((GLuint)cur != want) {
+        FFP_TRACE("LTW-FFP: *** GL_CURRENT_PROGRAM is %d but expected %u (draw #%lu)\n",
+                  cur, want, ffp_draw_count);
+    }
+}
+
+static void ffp_trace_glerror(GLenum mode, GLsizei count) {
+    ffp_trace_err("after-draw");
+}
+
+static void ffp_trace_note(const char* fmt, int a, int b) {
+    if (!trace_ffp) return;
+    FFP_TRACE("LTW-FFP: %s (a=0x%x b=%d)\n", fmt, a, b);
+}
+
+/* ------------------------------------------------------------------------- */
+/* Pixel probe                                                                */
+/*                                                                           */
+/* The state the trace prints has all looked correct while the frame stayed  */
+/* empty, so measure the output instead of inferring it. The framebuffer is   */
+/* sampled either side of one draw and the two differenced, which isolates    */
+/* exactly what that draw contributed regardless of what preceded it.        */
+/*                                                                           */
+/* glReadPixels stalls the pipeline, so this is opt-in and budgeted per draw  */
+/* path rather than per draw call -- otherwise the whole budget is spent on   */
+/* the first few frames. LTW_PROBE_PIXELS=<n> enables it with n draws per    */
+/* path; LTW_PROBE_ONLY=<path> restricts it to a single path.                 */
+/* ------------------------------------------------------------------------- */
+#define FFP_PROBE_COLS 32
+#define FFP_PROBE_ROWS 16
+#define FFP_PROBE_PATHS 8
+
+static bool probe_on = false;
+static int probe_budget = 6;
+static const char* probe_only = NULL;
+
+/* remaining budget per draw path, so the immediate and array paths each get
+ * sampled instead of the session's first N draws */
+static const char* probe_paths[FFP_PROBE_PATHS];
+static int probe_left[FFP_PROBE_PATHS];
+static int probe_npaths = 0;
+
+static unsigned char* probe_before = NULL;
+static unsigned char* probe_after = NULL;
+static long probe_cap = 0;
+static GLint probe_vp[4] = {0, 0, 0, 0};
+static GLint probe_fbo = -1;
+static const char* probe_armed = NULL;
+
+static int probe_path_index(const char* entry) {
+    int i;
+    for (i = 0; i < probe_npaths; i++)
+        if (!strcmp(probe_paths[i], entry)) return i;
+    if (probe_npaths >= FFP_PROBE_PATHS) return -1;
+    probe_paths[probe_npaths] = entry;
+    probe_left[probe_npaths] = probe_budget;
+    return probe_npaths++;
+}
+
+/* env_istrue only accepts "=1", so the budget is read straight from the
+ * environment instead: LTW_PROBE_PIXELS=<n>, defaulting to 6. */
+static bool probe_requested(void) {
+    static int cached = -1;
+    if (cached < 0) cached = getenv("LTW_PROBE_PIXELS") != NULL;
+    return cached != 0;
+}
+
+static void ffp_probe_init(void) {
+    const char* n;
+    if (probe_on) return;
+    if (!probe_requested()) return;
+    probe_on = true;
+    n = getenv("LTW_PROBE_PIXELS");
+    if (n && atoi(n) > 0) probe_budget = atoi(n);
+    probe_only = getenv("LTW_PROBE_ONLY");
+    FFP_TRACE("LTW-PROBE: enabled, %d draw(s) per path%s%s\n", probe_budget,
+              probe_only ? ", only " : "", probe_only ? probe_only : "");
+    FFP_TRACE("LTW-PROBE: NOTE reads stall the GPU and drain the error queue\n");
+}
+
+/* Spends one unit of this path's budget and marks it as armed, so the matching
+ * ffp_probe_report() knows the sample belongs to this draw. */
+static void ffp_probe_arm(const char* entry) {
+    int idx;
+    probe_armed = NULL;
+    if (!probe_requested()) return;
+    ffp_probe_init();
+    if (probe_only && strcmp(probe_only, entry)) return;
+    idx = probe_path_index(entry);
+    if (idx < 0 || probe_left[idx] <= 0) return;
+    probe_left[idx]--;
+    probe_armed = entry;
+}
+
+static bool probe_read(unsigned char** dst, GLint vp[4], GLint* fbo) {
+    GLenum err;
+    long need;
+    es3_functions.glGetIntegerv(GL_VIEWPORT, vp);
+    es3_functions.glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, fbo);
+    if (vp[2] <= 0 || vp[3] <= 0) return false;
+    need = (long)vp[2] * vp[3] * 4;
+    if (need > probe_cap) {
+        unsigned char* n = realloc(probe_before, need);
+        if (!n) return false;
+        probe_before = n;
+        n = realloc(probe_after, need);
+        if (!n) return false;
+        probe_after = n;
+        probe_cap = need;
+    }
+    if (!*dst) return false;
+    {
+        int guard = 0;
+        while (es3_functions.glGetError() != GL_NO_ERROR && ++guard < 64) { }
+    }
+    es3_functions.glReadPixels(vp[0], vp[1], vp[2], vp[3], GL_RGBA, GL_UNSIGNED_BYTE, *dst);
+    err = es3_functions.glGetError();
+    if (err != GL_NO_ERROR) {
+        FFP_TRACE("LTW-PROBE: readPixels failed 0x%x vp=%dx%d\n", err, vp[2], vp[3]);
+        return false;
+    }
+    return true;
+}
+
+static void ffp_probe_sample(void) {
+    if (!probe_armed) return;
+    if (!probe_read(&probe_before, probe_vp, &probe_fbo)) probe_armed = NULL;
+}
+
+static void ffp_probe_report(void) {
+    const char* entry = probe_armed;
+    GLint vp[4] = {0, 0, 0, 0};
+    GLint fbo = -1;
+    long total, changed = 0, p;
+    int x, y;
+    probe_armed = NULL;
+    if (!entry) return;
+    if (!probe_read(&probe_after, vp, &fbo)) return;
+    if (fbo != probe_fbo || vp[2] != probe_vp[2] || vp[3] != probe_vp[3]) {
+        FFP_TRACE("LTW-PROBE: framebuffer/viewport moved mid-draw, sample dropped\n");
+        return;
+    }
+    total = (long)vp[2] * vp[3];
+    for (p = 0; p < total; p++)
+        if (memcmp(&probe_before[p * 4], &probe_after[p * 4], 4)) changed++;
+
+    FFP_TRACE("LTW-PROBE: draw#%lu via=%s mode=0x%04x count=%d fbo=%d vp=%dx%d@%d,%d\n",
+              ffp_draw_count, entry, ffp_entry_mode, ffp_entry_count, fbo,
+              vp[2], vp[3], probe_vp[0], probe_vp[1]);
+    FFP_TRACE("LTW-PROBE:   %ld/%ld px changed by this draw (%.2f%%)\n",
+              changed, total, 100.0 * (double)changed / (double)(total ? total : 1));
+    FFP_TRACE("LTW-PROBE:   where (cell = %dx%d px, '.' = untouched):\n",
+              vp[2] / FFP_PROBE_COLS, vp[3] / FFP_PROBE_ROWS);
+    for (y = FFP_PROBE_ROWS - 1; y >= 0; y--) {
+        FFP_TRACE("LTW-PROBE:     ");
+        for (x = 0; x < FFP_PROBE_COLS; x++) {
+            int x0 = x * vp[2] / FFP_PROBE_COLS, x1 = (x + 1) * vp[2] / FFP_PROBE_COLS;
+            int y0 = y * vp[3] / FFP_PROBE_ROWS, y1 = (y + 1) * vp[3] / FFP_PROBE_ROWS;
+            int cx, cy, n = 0, tot = 0, frac;
+            for (cy = y0; cy < y1; cy++) {
+                for (cx = x0; cx < x1; cx++, tot++) {
+                    long q = ((long)cy * vp[2] + cx) * 4;
+                    if (memcmp(&probe_before[q], &probe_after[q], 4)) n++;
+                }
+            }
+            frac = tot ? (n * 9) / tot : 0;
+            FFP_TRACE("%c", frac <= 0 ? '.' : "123456789"[frac - 1]);
+        }
+        FFP_TRACE("\n");
+    }
+}
+
+static void ffp_trace_ptr(const char* label, const void* ap);
+
 /* ------------------------------------------------------------------------- */
 /* State                                                                     */
 /* ------------------------------------------------------------------------- */
 
 typedef struct {
     bool enabled;
+    bool set;            /* a pointer was supplied for this array */
     GLint size;
     GLenum type;
     GLsizei stride;
     const void* ptr;
+    GLuint buffer;       /* GL_ARRAY_BUFFER bound when ptr was supplied */
 } ffp_pointer_t;
+
+static void ffp_trace_ptr(const char* label, const void* ap) {
+    const ffp_pointer_t* a = (const ffp_pointer_t*)ap;
+    FFP_TRACE("LTW-FFP:   %-9s enabled=%d set=%d buffer=%u size=%d type=0x%04x stride=%d offset=%d\n",
+              label, a->enabled, a->set, a->buffer, a->size, a->type, a->stride, (int)(long)a->ptr);
+}
 
 typedef struct {
     float ambient[4];
@@ -102,7 +340,6 @@ typedef struct {
     int gen_mode[4][FFP_MAX_TEX];          /* [s/t/r/q][unit] */
     float gen_object[4][FFP_MAX_TEX][4];   /* [comp][unit][4] */
     float gen_eye[4][FFP_MAX_TEX][4];
-    float matrix[FFP_MAX_TEX][16];
 } ffp_texture_state_t;
 
 typedef struct {
@@ -231,6 +468,7 @@ typedef struct {
     GLint matShininess;
     GLint globalAmbient;
     GLint localViewer;
+    GLint twoSided;
     GLint colorMaterial;
     GLint colorMaterialMode;
     GLint colorSum;
@@ -479,36 +717,14 @@ static void state_default(ffp_state_t* s) {
 static const char* FFP_VERTEX_SHADER =
 "#version 300 es\n"
 "precision highp float;\n"
+"precision highp int;\n"
 "const int MAX_LIGHTS = 8;\n"
 "const int MAX_TEX = 4;\n"
 "uniform mat4 uModelView;\n"
 "uniform mat4 uProjection;\n"
 "uniform mat3 uNormalMatrix;\n"
 "uniform bool uNormalize;\n"
-"uniform bool uLighting;\n"
-"uniform int uNumLights;\n"
-"uniform bool uLightEnabled[MAX_LIGHTS];\n"
-"uniform bool uLightSpot[MAX_LIGHTS];\n"
-"uniform vec4 uLightPosition[MAX_LIGHTS];\n"
-"uniform vec4 uLightAmbient[MAX_LIGHTS];\n"
-"uniform vec4 uLightDiffuse[MAX_LIGHTS];\n"
-"uniform vec4 uLightSpecular[MAX_LIGHTS];\n"
-"uniform vec3 uLightSpotDir[MAX_LIGHTS];\n"
-"uniform float uLightSpotCos[MAX_LIGHTS];\n"
-"uniform float uLightSpotExp[MAX_LIGHTS];\n"
-"uniform vec3 uLightAtten[MAX_LIGHTS];\n"
-"uniform vec4 uMatAmbient;\n"
-"uniform vec4 uMatDiffuse;\n"
-"uniform vec4 uMatSpecular;\n"
-"uniform vec4 uMatEmission;\n"
-"uniform float uMatShininess;\n"
-"uniform vec4 uGlobalAmbient;\n"
-"uniform bool uLocalViewer;\n"
-"uniform bool uColorMaterial;\n"
-"uniform int uColorMaterialMode;\n"
 "uniform bool uColorSum;\n"
-"uniform bool uFogEnabled;\n"
-"uniform bool uFogCoordEnabled;\n"
 "uniform bool uTexEnabled[MAX_TEX];\n"
 "uniform mat4 uTexMatrix[MAX_TEX];\n"
 "uniform int uTexGenS[MAX_TEX];\n"
@@ -536,6 +752,8 @@ static const char* FFP_VERTEX_SHADER =
 "out float vFogFragCoord;\n"
 "out vec4 vTexCoord[MAX_TEX];\n"
 "out float vClipDist[6];\n"
+"out vec4 vEyePos;\n"
+"out vec3 vNormal;\n"
 "float genOne(int comp, int mode, vec4 objPlane, vec4 eyePlane, vec4 objPos, vec4 eyePos, vec3 N, vec3 view) {\n"
 "  if (mode == 1) return dot(objPlane, objPos);\n"
 "  if (mode == 2) return dot(eyePlane, eyePos);\n"
@@ -558,56 +776,11 @@ static const char* FFP_VERTEX_SHADER =
 "  vec4 eyePos = uModelView * objPos;\n"
 "  vec3 N = uNormalMatrix * aNormal;\n"
 "  N = uNormalize ? normalize(N) : N;\n"
-"  vec4 color = aColor;\n"
-"  vec4 matAmb = uMatAmbient;\n"
-"  vec4 matDif = uMatDiffuse;\n"
-"  vec4 matSpec = uMatSpecular;\n"
-"  vec4 matEmis = uMatEmission;\n"
-"  if (uColorMaterial) {\n"
-"    if (uColorMaterialMode == 0x1200) matAmb = color;\n"
-"    else if (uColorMaterialMode == 0x1201) matDif = color;\n"
-"    else if (uColorMaterialMode == 0x1202) matSpec = color;\n"
-"    else if (uColorMaterialMode == 0x1600) matEmis = color;\n"
-"    else { matAmb = color; matDif = color; }\n"
-"  }\n"
-"  vec4 outColor;\n"
-"  if (uLighting) {\n"
-"    vec3 P = eyePos.xyz;\n"
-"    vec3 V = uLocalViewer ? normalize(-P) : vec3(0.0, 0.0, 1.0);\n"
-"    vec3 Nn = normalize(N);\n"
-"    vec4 accum = uGlobalAmbient * matAmb + matEmis;\n"
-"#define LIGHT_BLOCK(I) \\\n"
-"    if (I < uNumLights && uLightEnabled[I]) { \\\n"
-"      vec4 lp = uLightPosition[I]; \\\n"
-"      vec3 L; float atten = 1.0; \\\n"
-"      if (lp.w == 0.0) { L = normalize(lp.xyz); } \\\n"
-"      else { vec3 d = lp.xyz - P; float dist = length(d); \\\n"
-"        L = d / max(dist, 1e-6); \\\n"
-"        atten = 1.0 / max(dot(uLightAtten[I], vec3(1.0, dist, dist*dist)), 1e-6); } \\\n"
-"      if (uLightSpot[I]) { float spot = dot(normalize(-L), normalize(uLightSpotDir[I])); \\\n"
-"        if (spot < uLightSpotCos[I]) atten = 0.0; \\\n"
-"        else atten *= pow(max(spot, 0.0), uLightSpotExp[I]); } \\\n"
-"      float ndl = max(dot(Nn, L), 0.0); \\\n"
-"      accum += (uLightAmbient[I] * matAmb + uLightDiffuse[I] * matDif * ndl) * atten; \\\n"
-"      if (ndl > 0.0) { vec3 H = normalize(L + V); \\\n"
-"        float spec = pow(max(dot(Nn, H), 0.0), max(uMatShininess, 1e-4)); \\\n"
-"        accum.rgb += (uLightSpecular[I].rgb * matSpec.rgb * spec) * atten; } \\\n"
-"    }\n"
-"  LIGHT_BLOCK(0)\n"
-"  LIGHT_BLOCK(1)\n"
-"  LIGHT_BLOCK(2)\n"
-"  LIGHT_BLOCK(3)\n"
-"  LIGHT_BLOCK(4)\n"
-"  LIGHT_BLOCK(5)\n"
-"  LIGHT_BLOCK(6)\n"
-"  LIGHT_BLOCK(7)\n"
-"#undef LIGHT_BLOCK\n"
-"    accum.a = matDif.a;\n"
-"    outColor = accum;\n"
-"  } else {\n"
-"    outColor = color;\n"
-"  }\n"
-"  vColor = clamp(outColor, 0.0, 1.0);\n"
+"  /* Lighting runs per fragment so that gl_FrontFacing is available for the\n"
+"     GL_TWO_SIDE normal flip. Only the inputs it needs are interpolated. */\n"
+"  vEyePos = eyePos;\n"
+"  vNormal = N;\n"
+"  vColor = clamp(aColor, 0.0, 1.0);\n"
 "  vSecondary = uColorSum ? aSecondaryColor : vec4(0.0);\n"
 "  vec3 viewDir = normalize(-eyePos.xyz);\n"
 "  vec3 Nn_l = normalize(N);\n"
@@ -632,7 +805,6 @@ static const char* FFP_VERTEX_SHADER =
 "  if (uTexGenT[3] != 0) tc.y = genOne(1, uTexGenT[3], uTexGenObjT[3], uTexGenEyeT[3], objPos, eyePos, Nn_l, viewDir);\n"
 "  if (uTexGenR[3] != 0) tc.z = genOne(2, uTexGenR[3], uTexGenObjR[3], uTexGenEyeR[3], objPos, eyePos, Nn_l, viewDir);\n"
 "  vTexCoord[3] = uTexMatrix[3] * tc;\n"
-"  vFogFragCoord = uFogCoordEnabled ? aFogCoord : -eyePos.z;\n"
 "  vClipDist[0] = (0 < uNumClipPlanes) ? dot(uClipPlanes[0], eyePos) : 1.0;\n"
 "  vClipDist[1] = (1 < uNumClipPlanes) ? dot(uClipPlanes[1], eyePos) : 1.0;\n"
 "  vClipDist[2] = (2 < uNumClipPlanes) ? dot(uClipPlanes[2], eyePos) : 1.0;\n"
@@ -645,11 +817,15 @@ static const char* FFP_VERTEX_SHADER =
 static const char* FFP_FRAGMENT_SHADER_FIXED =
 "#version 300 es\n"
 "precision highp float;\n"
+"precision highp int;\n"
+"const int MAX_LIGHTS = 8;\n"
 "in vec4 vColor;\n"
 "in vec4 vSecondary;\n"
 "in float vFogFragCoord;\n"
 "in vec4 vTexCoord[4];\n"
 "in float vClipDist[6];\n"
+"in vec4 vEyePos;\n"
+"in vec3 vNormal;\n"
 "uniform bool uTexEnabled[4];\n"
 "uniform int uTexTarget[4];\n"
 "uniform sampler2D uTex2D0;\n"
@@ -672,6 +848,28 @@ static const char* FFP_FRAGMENT_SHADER_FIXED =
 "uniform float uFogDensity;\n"
 "uniform vec4 uFogColor;\n"
 "uniform int uNumClipPlanes;\n"
+"uniform bool uLighting;\n"
+"uniform bool uTwoSided;\n"
+"uniform bool uLocalViewer;\n"
+"uniform bool uColorMaterial;\n"
+"uniform int uColorMaterialMode;\n"
+"uniform int uNumLights;\n"
+"uniform bool uLightEnabled[MAX_LIGHTS];\n"
+"uniform bool uLightSpot[MAX_LIGHTS];\n"
+"uniform vec4 uLightPosition[MAX_LIGHTS];\n"
+"uniform vec4 uLightAmbient[MAX_LIGHTS];\n"
+"uniform vec4 uLightDiffuse[MAX_LIGHTS];\n"
+"uniform vec4 uLightSpecular[MAX_LIGHTS];\n"
+"uniform vec3 uLightSpotDir[MAX_LIGHTS];\n"
+"uniform float uLightSpotCos[MAX_LIGHTS];\n"
+"uniform float uLightSpotExp[MAX_LIGHTS];\n"
+"uniform vec3 uLightAtten[MAX_LIGHTS];\n"
+"uniform vec4 uMatAmbient;\n"
+"uniform vec4 uMatDiffuse;\n"
+"uniform vec4 uMatSpecular;\n"
+"uniform vec4 uMatEmission;\n"
+"uniform float uMatShininess;\n"
+"uniform vec4 uGlobalAmbient;\n"
 "out vec4 fragColor;\n"
 "vec4 sampleTex0(vec4 tc) { if (uTexTarget[0] == 1) return texture(uTexCube0, tc.xyz); return texture(uTex2D0, tc.xy / tc.w); }\n"
 "vec4 sampleTex1(vec4 tc) { if (uTexTarget[1] == 1) return texture(uTexCube1, tc.xyz); return texture(uTex2D1, tc.xy / tc.w); }\n"
@@ -687,6 +885,55 @@ static const char* FFP_FRAGMENT_SHADER_FIXED =
 "}\n"
 "void main() {\n"
 "  vec4 color = vColor;\n"
+"  if (uLighting) {\n"
+"    vec3 P = vEyePos.xyz;\n"
+"    vec3 N = normalize(vNormal);\n"
+"    /* GL_TWO_SIDE lights back faces with the normal reversed. Without this\n"
+"       anything seen from behind (the first person hand, entity back faces)\n"
+"       is lit by a normal pointing away and comes out black. */\n"
+"    if (uTwoSided && !gl_FrontFacing) N = -N;\n"
+"    vec4 matAmb = uMatAmbient;\n"
+"    vec4 matDif = uMatDiffuse;\n"
+"    vec4 matSpec = uMatSpecular;\n"
+"    vec4 matEmis = uMatEmission;\n"
+"    if (uColorMaterial) {\n"
+"      if (uColorMaterialMode == 0x1200) matAmb = color;\n"
+"      else if (uColorMaterialMode == 0x1201) matDif = color;\n"
+"      else if (uColorMaterialMode == 0x1202) matSpec = color;\n"
+"      else if (uColorMaterialMode == 0x1600) matEmis = color;\n"
+"      else { matAmb = color; matDif = color; }\n"
+"    }\n"
+"    vec3 V = uLocalViewer ? normalize(-P) : vec3(0.0, 0.0, 1.0);\n"
+"    vec4 accum = uGlobalAmbient * matAmb + matEmis;\n"
+"#define LIGHT_BLOCK(I) \\\n"
+"    if (I < uNumLights && uLightEnabled[I]) { \\\n"
+"      vec4 lp = uLightPosition[I]; \\\n"
+"      vec3 L; float atten = 1.0; \\\n"
+"      if (lp.w == 0.0) { L = normalize(lp.xyz); } \\\n"
+"      else { vec3 d = lp.xyz - P; float dist = length(d); \\\n"
+"        L = d / max(dist, 1e-6); \\\n"
+"        atten = 1.0 / max(dot(uLightAtten[I], vec3(1.0, dist, dist*dist)), 1e-6); } \\\n"
+"      if (uLightSpot[I]) { float spot = dot(normalize(-L), normalize(uLightSpotDir[I])); \\\n"
+"        if (spot < uLightSpotCos[I]) atten = 0.0; \\\n"
+"        else atten *= pow(max(spot, 0.0), uLightSpotExp[I]); } \\\n"
+"      float ndl = max(dot(N, L), 0.0); \\\n"
+"      accum += (uLightAmbient[I] * matAmb + uLightDiffuse[I] * matDif * ndl) * atten; \\\n"
+"      if (ndl > 0.0) { vec3 H = normalize(L + V); \\\n"
+"        float spec = pow(max(dot(N, H), 0.0), max(uMatShininess, 1e-4)); \\\n"
+"        accum.rgb += (uLightSpecular[I].rgb * matSpec.rgb * spec) * atten; } \\\n"
+"    }\n"
+"  LIGHT_BLOCK(0)\n"
+"  LIGHT_BLOCK(1)\n"
+"  LIGHT_BLOCK(2)\n"
+"  LIGHT_BLOCK(3)\n"
+"  LIGHT_BLOCK(4)\n"
+"  LIGHT_BLOCK(5)\n"
+"  LIGHT_BLOCK(6)\n"
+"  LIGHT_BLOCK(7)\n"
+"#undef LIGHT_BLOCK\n"
+"    accum.a = matDif.a;\n"
+"    color = clamp(accum, 0.0, 1.0);\n"
+"  }\n"
 "  color.rgb += vSecondary.rgb;\n"
 "  if (uTexEnabled[0]) color = applyEnv(color, sampleTex0(vTexCoord[0]), uEnvMode[0], uEnvColor[0]);\n"
 "  if (uTexEnabled[1]) color = applyEnv(color, sampleTex1(vTexCoord[1]), uEnvMode[1], uEnvColor[1]);\n"
@@ -742,6 +989,7 @@ static GLuint ffp_compile(GLenum type, const char* src) {
             char* log = malloc(len);
             es3_functions.glGetShaderInfoLog(shader, len, NULL, log);
             printf("LTW-FFP: shader compile failed: %s\n", log);
+        fflush(stdout);
             free(log);
         }
         es3_functions.glDeleteShader(shader);
@@ -778,6 +1026,7 @@ static void ffp_get_uniforms(ffp_context_t* c) {
     l->matShininess = es3_functions.glGetUniformLocation(p, "uMatShininess");
     l->globalAmbient = es3_functions.glGetUniformLocation(p, "uGlobalAmbient");
     l->localViewer = es3_functions.glGetUniformLocation(p, "uLocalViewer");
+    l->twoSided = es3_functions.glGetUniformLocation(p, "uTwoSided");
     l->colorMaterial = es3_functions.glGetUniformLocation(p, "uColorMaterial");
     l->colorMaterialMode = es3_functions.glGetUniformLocation(p, "uColorMaterialMode");
     l->colorSum = es3_functions.glGetUniformLocation(p, "uColorSum");
@@ -824,6 +1073,7 @@ static void ffp_ensure_program(ffp_context_t* c) {
         if (fs) es3_functions.glDeleteShader(fs);
         c->program_failed = true;
         printf("LTW-FFP: failed to build the fixed-function shader\n");
+        fflush(stdout);
         return;
     }
     GLuint p = es3_functions.glCreateProgram();
@@ -854,7 +1104,7 @@ static void ffp_ensure_program(ffp_context_t* c) {
         if (len > 1) {
             char* log = malloc(len);
             es3_functions.glGetProgramInfoLog(p, len, NULL, log);
-            printf("LTW-FFP: program link failed: %s\n", log);
+            FFP_TRACE("LTW-FFP: program link failed: %s\n", log);
             free(log);
         }
         es3_functions.glDeleteProgram(p);
@@ -863,6 +1113,14 @@ static void ffp_ensure_program(ffp_context_t* c) {
     }
     c->program = p;
     ffp_get_uniforms(c);
+    if (ffp_trace_on()) {
+        FFP_TRACE("LTW-FFP: program %u linked OK\n", c->program);
+        FFP_TRACE("LTW-FFP:   uModelView=%d uProjection=%d uLighting=%d uTexEnabled=%d uEnvMode=%d uNumLights=%d uNormalize=%d\n",
+               c->loc.modelView, c->loc.projection, c->loc.lighting, c->loc.texEnabled,
+               c->loc.envMode, c->loc.numLights, c->loc.normalize);
+        FFP_TRACE("LTW-FFP:   uTex2D[0]=%d uTexCube[0]=%d alphaTest=%d fogEnabled=%d\n",
+               c->loc.tex2D[0], c->loc.texCube[0], c->loc.alphaTest, c->loc.fogEnabled);
+    }
 }
 
 /* ------------------------------------------------------------------------- */
@@ -957,7 +1215,7 @@ static void ffp_replay(ffp_context_t* c, int list);
 
 static void ffp_set_attrib_pointer(GLenum loc, const ffp_pointer_t* a, bool normalized, int defsize) {
     GLboolean norm = GL_FALSE;
-    if (a->enabled && a->ptr != NULL) {
+    if (a->enabled && a->set) {
         if (normalized) {
             switch (a->type) {
                 case GL_BYTE:
@@ -973,8 +1231,14 @@ static void ffp_set_attrib_pointer(GLenum loc, const ffp_pointer_t* a, bool norm
                     break;
             }
         }
+        /* The offset was captured against a specific array buffer, so that
+         * buffer has to be bound while the pointer is re-issued. Restore
+         * whatever the application had bound afterwards. */
+        GLint prevArray = current_context ? (GLint)current_context->bound_buffers[0] : 0;
+        if ((GLuint)prevArray != a->buffer) es3_functions.glBindBuffer(GL_ARRAY_BUFFER, a->buffer);
         es3_functions.glVertexAttribPointer(loc, a->size ? a->size : defsize, a->type,
                                             norm, a->stride, a->ptr);
+        if ((GLuint)prevArray != a->buffer) es3_functions.glBindBuffer(GL_ARRAY_BUFFER, (GLuint)prevArray);
         es3_functions.glEnableVertexAttribArray(loc);
     } else {
         es3_functions.glDisableVertexAttribArray(loc);
@@ -988,21 +1252,23 @@ static void ffp_apply_arrays(ffp_context_t* c) {
     FFP_MARK(c);
     es3_functions.glDisableVertexAttribArray(FFP_LOC_POSITION);
     ffp_set_attrib_pointer(FFP_LOC_POSITION, &s->vertex_array, false, 4);
-    if (!s->vertex_array.enabled) es3_functions.glVertexAttrib4f(FFP_LOC_POSITION, 0.0f, 0.0f, 0.0f, 1.0f);
+    if (!s->vertex_array.enabled || !s->vertex_array.set)
+        es3_functions.glVertexAttrib4f(FFP_LOC_POSITION, 0.0f, 0.0f, 0.0f, 1.0f);
     ffp_set_attrib_pointer(FFP_LOC_NORMAL, &s->normal_array, true, 3);
-    if (!s->normal_array.enabled)
+    if (!s->normal_array.enabled || !s->normal_array.set)
         es3_functions.glVertexAttrib3f(FFP_LOC_NORMAL, s->current_normal[0], s->current_normal[1], s->current_normal[2]);
     ffp_set_attrib_pointer(FFP_LOC_COLOR, &s->color_array, true, 4);
-    if (!s->color_array.enabled)
+    if (!s->color_array.enabled || !s->color_array.set)
         es3_functions.glVertexAttrib4f(FFP_LOC_COLOR, s->current_color[0], s->current_color[1], s->current_color[2], s->current_color[3]);
     ffp_set_attrib_pointer(FFP_LOC_SECONDARY, &s->secondary_array, true, 4);
-    if (!s->secondary_array.enabled)
+    if (!s->secondary_array.enabled || !s->secondary_array.set)
         es3_functions.glVertexAttrib4f(FFP_LOC_SECONDARY, s->current_secondary[0], s->current_secondary[1], s->current_secondary[2], s->current_secondary[3]);
     ffp_set_attrib_pointer(FFP_LOC_FOGCOORD, &s->fog_array, false, 1);
-    if (!s->fog_array.enabled) es3_functions.glVertexAttrib1f(FFP_LOC_FOGCOORD, s->current_fogcoord);
+    if (!s->fog_array.enabled || !s->fog_array.set)
+        es3_functions.glVertexAttrib1f(FFP_LOC_FOGCOORD, s->current_fogcoord);
     for (u = 0; u < FFP_MAX_TEX; u++) {
         ffp_set_attrib_pointer(FFP_LOC_TEXCOORD0 + u, &s->texcoord_array[u], false, 4);
-        if (!s->texcoord_array[u].enabled)
+        if (!s->texcoord_array[u].enabled || !s->texcoord_array[u].set)
             es3_functions.glVertexAttrib4f(FFP_LOC_TEXCOORD0 + u,
                                            s->current_texcoord[u][0], s->current_texcoord[u][1],
                                            s->current_texcoord[u][2], s->current_texcoord[u][3]);
@@ -1048,6 +1314,7 @@ static void ffp_upload_uniforms(ffp_context_t* c) {
     es3_functions.glUniform1f(l->matShininess, s->material_front.shininess);
     es3_functions.glUniform4fv(l->globalAmbient, 1, s->light.model_ambient);
     es3_functions.glUniform1i(l->localViewer, s->light.local_viewer);
+    es3_functions.glUniform1i(l->twoSided, s->light.two_side);
     es3_functions.glUniform1i(l->colorMaterial, s->color_material);
     es3_functions.glUniform1i(l->colorMaterialMode, s->color_material_mode);
     es3_functions.glUniform1i(l->colorSum, s->color_sum);
@@ -1060,7 +1327,9 @@ static void ffp_upload_uniforms(ffp_context_t* c) {
     es3_functions.glUniform4fv(l->fogColor, 1, s->fog_color);
     es3_functions.glUniform1iv(l->texEnabled, FFP_MAX_TEX, s->tex.enabled);
     es3_functions.glUniform1iv(l->texTarget, FFP_MAX_TEX, s->tex.target);
-    es3_functions.glUniformMatrix4fv(l->texMatrix, FFP_MAX_TEX, GL_FALSE, (float*)s->tex.matrix);
+    /* The texture matrix lives in s->texture, which is what glMatrixMode(GL_TEXTURE)
+     * and the load/multiply entry points operate on. */
+    es3_functions.glUniformMatrix4fv(l->texMatrix, FFP_MAX_TEX, GL_FALSE, (float*)s->texture);
     es3_functions.glUniform1iv(l->texGenS, FFP_MAX_TEX, s->tex.gen_mode[0]);
     es3_functions.glUniform1iv(l->texGenT, FFP_MAX_TEX, s->tex.gen_mode[1]);
     es3_functions.glUniform1iv(l->texGenR, FFP_MAX_TEX, s->tex.gen_mode[2]);
@@ -1091,9 +1360,13 @@ static void ffp_upload_uniforms(ffp_context_t* c) {
         es3_functions.glUniform1i(l->numClipPlanes, count);
         if (count > 0) es3_functions.glUniform4fv(l->clipPlanes, count, (float*)planes);
     }
+    /* The fragment shader declares a 2D and a cube sampler per texture unit.
+     * Two different sampler types sharing a single texture unit makes every
+     * draw fail with GL_INVALID_OPERATION, so the cube samplers get their own
+     * half of the texture unit space. */
     for (i = 0; i < FFP_MAX_TEX; i++) {
         if (l->tex2D[i] >= 0) es3_functions.glUniform1i(l->tex2D[i], i);
-        if (l->texCube[i] >= 0) es3_functions.glUniform1i(l->texCube[i], i);
+        if (l->texCube[i] >= 0) es3_functions.glUniform1i(l->texCube[i], FFP_MAX_TEX + i);
     }
 }
 
@@ -1150,11 +1423,16 @@ static void ffp_issue(GLenum mode, GLsizei count, bool indexed, GLenum itype, co
     bool mapped = false;
     if (!c) return;
     if (ffp_mode_native(mode)) {
+        ffp_probe_arm(ffp_entry);
+        ffp_probe_sample();
         if (indexed) es3_functions.glDrawElements(mode, count, itype, iptr);
         else es3_functions.glDrawArrays(mode, first, count);
+        ffp_trace_current_program(c->program);
+        ffp_trace_err("draw-native");
+        ffp_probe_report();
         return;
     }
-    if (count < 3) return;
+    if (count < 3) { ffp_trace_note("mode=0x%04x count=%d DROPPED count<3", mode, count); return; }
     ffp_ensure_idx(c, count * 3 + 6);
     if (!c->idx_scratch) return;
     /* If indices live in a buffer object, map them so we can read them on host. */
@@ -1200,22 +1478,126 @@ static void ffp_issue(GLenum mode, GLsizei count, bool indexed, GLenum itype, co
             es3_functions.glUnmapBuffer(GL_ELEMENT_ARRAY_BUFFER);
             mapped = false;
         }
-        if (n == 0) return;
+        if (n == 0) { ffp_trace_note("mode=0x%04x DROPPED n==0", mode, 0); return; }
         if (c->quad_ibo == 0) es3_functions.glGenBuffers(1, &c->quad_ibo);
         es3_functions.glGetIntegerv(GL_ELEMENT_ARRAY_BUFFER_BINDING, &prevIbo);
         es3_functions.glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, c->quad_ibo);
+        ffp_trace_err("bind_ibo");
         es3_functions.glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(GLuint) * n, out, GL_STREAM_DRAW);
+        ffp_trace_err("ibo_bufferdata");
+        ffp_probe_arm(ffp_entry);
+        ffp_probe_sample();
         es3_functions.glDrawElements(GL_TRIANGLES, n, GL_UNSIGNED_INT, 0);
+        ffp_trace_current_program(c->program);
+        ffp_trace_err("draw-elements");
+        ffp_probe_report();
         es3_functions.glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, prevIbo);
+        ffp_trace_glerror(mode, count);
     }
 }
 
 static void ffp_begin_draw(ffp_context_t* c) {
     ffp_ensure_program(c);
-    if (c->program == 0) return;
+    if (c->program == 0) {
+        if (ffp_trace_on() && trace_draws_left > 0) {
+            trace_draws_left--;
+            FFP_TRACE("LTW-FFP: draw SKIPPED, no program (failed=%d)\n", c->program_failed);
+        }
+        return;
+    }
     es3_functions.glUseProgram(c->program);
     ffp_upload_uniforms(c);
     ffp_apply_arrays(c);
+    ffp_trace_drain();
+    ffp_trace_err("pre-draw");
+    /* The world renders with lighting off, so lit draws are exactly the
+     * entity / hand / inventory set. */
+    if (ffp_trace_on() && c->state.lighting && trace_lit_left > 0) {
+        ffp_state_t* t = &c->state;
+        trace_lit_left--;
+        FFP_TRACE("LTW-FFP: LIT draw#%lu via=%s mode=0x%04x count=%d two_side=%d localViewer=%d "
+                  "colorSum=%d colMat=%d mode=0x%x\n",
+                  ffp_draw_count, ffp_entry, ffp_entry_mode, ffp_entry_count,
+                  t->light.two_side, t->light.local_viewer, t->color_sum,
+                  t->color_material, t->color_material_mode);
+        FFP_TRACE("LTW-FFP:     lights[0..7]=%d%d%d%d%d%d%d%d  light0 pos=(%g %g %g w%g) "
+                  "diff=(%g %g %g) atten=(%g %g %g)\n",
+                  t->light.enabled[0], t->light.enabled[1], t->light.enabled[2], t->light.enabled[3],
+                  t->light.enabled[4], t->light.enabled[5], t->light.enabled[6], t->light.enabled[7],
+                  t->light.position[0][0], t->light.position[0][1], t->light.position[0][2],
+                  t->light.position[0][3], t->light.diffuse[0][0], t->light.diffuse[0][1],
+                  t->light.diffuse[0][2], t->light.atten[0][0], t->light.atten[0][1], t->light.atten[0][2]);
+        FFP_TRACE("LTW-FFP:     matAmb=(%g %g %g) matDif=(%g %g %g) matEmis=(%g %g %g) "
+                  "globalAmb=(%g %g %g) curColor=(%g %g %g %g)\n",
+                  t->material_front.ambient[0], t->material_front.ambient[1], t->material_front.ambient[2],
+                  t->material_front.diffuse[0], t->material_front.diffuse[1], t->material_front.diffuse[2],
+                  t->material_front.emission[0], t->material_front.emission[1], t->material_front.emission[2],
+                  t->light.model_ambient[0], t->light.model_ambient[1], t->light.model_ambient[2],
+                  t->current_color[0], t->current_color[1], t->current_color[2], t->current_color[3]);
+        ffp_trace_ptr("vertex", &t->vertex_array);
+        ffp_trace_ptr("normal", &t->normal_array);
+        ffp_trace_ptr("color", &t->color_array);
+        ffp_trace_ptr("texcoord0", &t->texcoord_array[0]);
+    }
+    /* The empty-hand quad carries position and texcoord only. With no colour
+     * array the shader falls back to the current colour, so a stale or
+     * transparent glColor would make it vanish. */
+    if (ffp_trace_on() && !c->state.color_array.enabled && trace_nocolor_left > 0) {
+        ffp_state_t* t = &c->state;
+        trace_nocolor_left--;
+        FFP_TRACE("LTW-FFP: NOCOLOR draw#%lu via=%s mode=0x%04x count=%d lit=%d tex=%d alphaTest=%d "
+                  "env0=0x%x curColor=(%g %g %g %g)\n",
+                  ffp_draw_count, ffp_entry, ffp_entry_mode, ffp_entry_count,
+                  t->lighting, t->tex.enabled[0], t->alpha_test,
+                  t->tex.env_mode[0], t->current_color[0], t->current_color[1],
+                  t->current_color[2], t->current_color[3]);
+        ffp_trace_ptr("vertex", &t->vertex_array);
+        ffp_trace_ptr("texcoord0", &t->texcoord_array[0]);
+        {
+            GLint tex0 = 0, fb = 0, vp[4] = {0,0,0,0};
+            es3_functions.glGetIntegerv(GL_TEXTURE_BINDING_2D, &tex0);
+            es3_functions.glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &fb);
+            es3_functions.glGetIntegerv(GL_VIEWPORT, vp);
+            FFP_TRACE("LTW-FFP:     alphaFunc=0x%x alphaRef=%g texBound=%d fbo=%d viewport=%dx%d@%d,%d\n",
+                      t->alpha_func, t->alpha_ref, tex0, fb, vp[2], vp[3], vp[0], vp[1]);
+            FFP_TRACE("LTW-FFP:     modelview=[%g %g %g %g | %g %g %g %g | %g %g %g %g | %g %g %g %g]\n",
+                      t->modelview[0],t->modelview[1],t->modelview[2],t->modelview[3],
+                      t->modelview[4],t->modelview[5],t->modelview[6],t->modelview[7],
+                      t->modelview[8],t->modelview[9],t->modelview[10],t->modelview[11],
+                      t->modelview[12],t->modelview[13],t->modelview[14],t->modelview[15]);
+            FFP_TRACE("LTW-FFP:     projection=[%g %g %g %g | %g %g %g %g | %g %g %g %g | %g %g %g %g]\n",
+                      t->projection[0],t->projection[1],t->projection[2],t->projection[3],
+                      t->projection[4],t->projection[5],t->projection[6],t->projection[7],
+                      t->projection[8],t->projection[9],t->projection[10],t->projection[11],
+                      t->projection[12],t->projection[13],t->projection[14],t->projection[15]);
+        }
+    }
+    if (ffp_trace_on() && trace_draws_left > 0) {
+        trace_draws_left--;
+        ffp_state_t* s = &c->state;
+        FFP_TRACE("LTW-FFP: draw program=%u lighting=%d normalize=%d texEnabled=%d envMode0=0x%04x\n",
+               c->program, s->lighting, s->normalize, s->tex.enabled[0], s->tex.env_mode[0]);
+        FFP_TRACE("LTW-FFP:   fog on=%d mode=0x%04x start=%g end=%g density=%g color=[%g %g %g %g]\n",
+               s->fog_enabled, s->fog_mode, s->fog_start, s->fog_end, s->fog_density,
+               s->fog_color[0], s->fog_color[1], s->fog_color[2], s->fog_color[3]);
+        FFP_TRACE("LTW-FFP:   alphaTest=%d func=0x%04x ref=%g colorSum=%d\n",
+               s->alpha_test, s->alpha_func, s->alpha_ref, s->color_sum);
+        FFP_TRACE("LTW-FFP:   texmatrix0=[%g %g %g %g | %g %g %g %g | %g %g %g %g | %g %g %g %g]\n",
+               s->texture[0][0], s->texture[0][4], s->texture[0][8], s->texture[0][12],
+               s->texture[0][1], s->texture[0][5], s->texture[0][9], s->texture[0][13],
+               s->texture[0][2], s->texture[0][6], s->texture[0][10], s->texture[0][14],
+               s->texture[0][3], s->texture[0][7], s->texture[0][11], s->texture[0][15]);
+        FFP_TRACE("LTW-FFP:   modelview=[%g %g %g %g | %g %g %g %g]\n",
+               s->modelview[0], s->modelview[4], s->modelview[8], s->modelview[12],
+               s->modelview[1], s->modelview[5], s->modelview[9], s->modelview[13]);
+        FFP_TRACE("LTW-FFP:   projection=[%g %g %g %g | %g %g %g %g]\n",
+               s->projection[0], s->projection[4], s->projection[8], s->projection[12],
+               s->projection[1], s->projection[5], s->projection[9], s->projection[13]);
+        ffp_trace_ptr("vertex", &s->vertex_array);
+        ffp_trace_ptr("color", &s->color_array);
+        ffp_trace_ptr("texcoord0", &s->texcoord_array[0]);
+        ffp_trace_ptr("normal", &s->normal_array);
+    }
 }
 
 static void ffp_end_draw(void) {
@@ -1284,6 +1666,10 @@ static void ffp_imm_bind(ffp_context_t* c) {
 
 static void ffp_imm_flush(ffp_context_t* c) {
     if (c->imm_count == 0) return;
+    ffp_draw_count++;
+    ffp_entry = "immediate";
+    ffp_entry_mode = c->state.begin_mode;
+    ffp_entry_count = c->imm_count;
     ffp_begin_draw(c);
     if (c->program != 0) {
         ffp_imm_bind(c);
@@ -1972,39 +2358,46 @@ void glClientActiveTexture(GLenum texture) {
     c->state.client_active_texture = texture;
 }
 
+/* Records a client array. The pointer is a byte offset into the array buffer
+ * that is bound right now, so that buffer has to be captured alongside it.
+ * Offset zero is a perfectly valid offset, which is why "set" is tracked
+ * separately: a null pointer with no buffer bound means no array at all,
+ * while a null pointer with a buffer bound is the start of that buffer. */
+static void ffp_set_pointer(ffp_pointer_t* a, GLint size, GLenum type, GLsizei stride, const void* ptr) {
+    a->size = size; a->type = type;
+    a->stride = stride; a->ptr = ptr;
+    a->buffer = current_context ? current_context->bound_buffers[0] : 0;
+    a->set = (a->buffer != 0) || (ptr != NULL);
+}
+
 void glVertexPointer(GLint size, GLenum type, GLsizei stride, const GLvoid* pointer) {
     ffp_context_t* c = ffp_ensure();
     if (!c) return;
-    c->state.vertex_array.size = size; c->state.vertex_array.type = type;
-    c->state.vertex_array.stride = stride; c->state.vertex_array.ptr = pointer;
+    ffp_set_pointer(&c->state.vertex_array, size, type, stride, pointer);
     ffp_apply_arrays(c);
 }
 void glNormalPointer(GLenum type, GLsizei stride, const GLvoid* pointer) {
     ffp_context_t* c = ffp_ensure();
     if (!c) return;
-    c->state.normal_array.size = 3; c->state.normal_array.type = type;
-    c->state.normal_array.stride = stride; c->state.normal_array.ptr = pointer;
+    ffp_set_pointer(&c->state.normal_array, 3, type, stride, pointer);
     ffp_apply_arrays(c);
 }
 void glColorPointer(GLint size, GLenum type, GLsizei stride, const GLvoid* pointer) {
     ffp_context_t* c = ffp_ensure();
     if (!c) return;
-    c->state.color_array.size = size; c->state.color_array.type = type;
-    c->state.color_array.stride = stride; c->state.color_array.ptr = pointer;
+    ffp_set_pointer(&c->state.color_array, size, type, stride, pointer);
     ffp_apply_arrays(c);
 }
 void glSecondaryColorPointer(GLint size, GLenum type, GLsizei stride, const GLvoid* pointer) {
     ffp_context_t* c = ffp_ensure();
     if (!c) return;
-    c->state.secondary_array.size = size; c->state.secondary_array.type = type;
-    c->state.secondary_array.stride = stride; c->state.secondary_array.ptr = pointer;
+    ffp_set_pointer(&c->state.secondary_array, size, type, stride, pointer);
     ffp_apply_arrays(c);
 }
 void glFogCoordPointer(GLenum type, GLsizei stride, const GLvoid* pointer) {
     ffp_context_t* c = ffp_ensure();
     if (!c) return;
-    c->state.fog_array.size = 1; c->state.fog_array.type = type;
-    c->state.fog_array.stride = stride; c->state.fog_array.ptr = pointer;
+    ffp_set_pointer(&c->state.fog_array, 1, type, stride, pointer);
     ffp_apply_arrays(c);
 }
 void glTexCoordPointer(GLint size, GLenum type, GLsizei stride, const GLvoid* pointer) {
@@ -2013,8 +2406,7 @@ void glTexCoordPointer(GLint size, GLenum type, GLsizei stride, const GLvoid* po
     if (!c) return;
     u = c->state.client_active_texture - GL_TEXTURE0;
     if (u < 0 || u >= FFP_MAX_TEX) u = 0;
-    c->state.texcoord_array[u].size = size; c->state.texcoord_array[u].type = type;
-    c->state.texcoord_array[u].stride = stride; c->state.texcoord_array[u].ptr = pointer;
+    ffp_set_pointer(&c->state.texcoord_array[u], size, type, stride, pointer);
     ffp_apply_arrays(c);
 }
 
@@ -2093,14 +2485,46 @@ void glGetPointerv(GLenum pname, void** params) {
 
 void glDrawArrays(GLenum mode, GLint first, GLsizei count) {
     ffp_context_t* c = FFP;
-    if (!c || !c->ff_in_use) { es3_functions.glDrawArrays(mode, first, count); return; }
+    ffp_draw_count++;
+    ffp_entry = "arrays";
+    ffp_entry_mode = mode;
+    ffp_entry_count = count;
+    /* Sample the whole session, not just the first few startup draws, so
+     * terrain and HUD passes show up too. */
+    if (ffp_trace_on() && (trace_draws_left > 0 || ffp_draw_count % 50 == 0)) {
+        if (trace_draws_left > 0) trace_draws_left--;
+        ffp_pointer_t* tc = c ? &c->state.texcoord_array[0] : NULL;
+        FFP_TRACE("LTW-FFP: draw#%lu mode=0x%04x first=%d count=%d ff=%d prog=%u lit=%d en=%d/%d/%d",
+                  ffp_draw_count, mode, first, count, c ? c->ff_in_use : -1, c ? c->program : 0,
+                  c ? c->state.lighting : -1,
+                  c ? c->state.vertex_array.enabled : -1,
+                  c ? c->state.color_array.enabled : -1,
+                  tc ? tc->enabled : -1);
+        if (tc)
+            FFP_TRACE(" | tc0 set=%d size=%d type=0x%04x stride=%d off=%d buf=%u | tcXform diag=%g,%g,%g,%g",
+                      tc->set, tc->size, tc->type, tc->stride, (int)(long)tc->ptr, tc->buffer,
+                      c->state.texture[0][0], c->state.texture[0][5],
+                      c->state.texture[0][10], c->state.texture[0][15]);
+        FFP_TRACE("\n");
+    }
+    if (!c || !c->ff_in_use) {
+        es3_functions.glDrawArrays(mode, first, count);
+        ffp_trace_glerror(mode, count);
+        return;
+    }
     ffp_begin_draw(c);
-    if (c->program != 0) ffp_issue(mode, count, false, 0, NULL, first);
+    if (c->program != 0) {
+        ffp_issue(mode, count, false, 0, NULL, first);
+    }
     ffp_end_draw();
 }
 
 void glDrawElements(GLenum mode, GLsizei count, GLenum type, const GLvoid* indices) {
     ffp_context_t* c = FFP;
+    ffp_draw_count++;
+    ffp_entry = "elements";
+    ffp_entry_mode = mode;
+    ffp_entry_count = count;
     if (!c || !c->ff_in_use) { es3_functions.glDrawElements(mode, count, type, indices); return; }
     ffp_begin_draw(c);
     if (c->program != 0) ffp_issue(mode, count, true, type, indices, 0);
@@ -2109,6 +2533,10 @@ void glDrawElements(GLenum mode, GLsizei count, GLenum type, const GLvoid* indic
 
 void glDrawRangeElements(GLenum mode, GLuint start, GLuint end, GLsizei count, GLenum type, const GLvoid* indices) {
     ffp_context_t* c = FFP;
+    ffp_draw_count++;
+    ffp_entry = "rangeelem";
+    ffp_entry_mode = mode;
+    ffp_entry_count = count;
     if (!c || !c->ff_in_use) { es3_functions.glDrawRangeElements(mode, start, end, count, type, indices); return; }
     ffp_begin_draw(c);
     if (c->program != 0) ffp_issue(mode, count, true, type, indices, 0);
@@ -2177,30 +2605,32 @@ void glArrayElement(GLint i) {
     if (!c) return;
     FFP_MARK(c);
     s = &c->state;
-    if (s->vertex_array.enabled) {
+    /* Arrays backed by a buffer object hold a byte offset, not a host
+     * address, so they cannot be dereferenced here. */
+    if (s->vertex_array.enabled && s->vertex_array.set && !s->vertex_array.buffer) {
         ffp_fetch(s->vertex_array.type, s->vertex_array.ptr, s->vertex_array.stride, i, s->vertex_array.size, p, false);
         if (s->vertex_array.size < 3) p[2] = 0.0f;
         if (s->vertex_array.size < 4) p[3] = 1.0f;
     }
-    if (s->normal_array.enabled) {
+    if (s->normal_array.enabled && s->normal_array.set && !s->normal_array.buffer) {
         ffp_fetch(s->normal_array.type, s->normal_array.ptr, s->normal_array.stride, i, 3, tmp, true);
         s->current_normal[0] = tmp[0]; s->current_normal[1] = tmp[1]; s->current_normal[2] = tmp[2];
     }
-    if (s->color_array.enabled) {
+    if (s->color_array.enabled && s->color_array.set && !s->color_array.buffer) {
         ffp_fetch(s->color_array.type, s->color_array.ptr, s->color_array.stride, i, s->color_array.size, tmp, true);
         if (s->color_array.size < 4) tmp[3] = 1.0f;
         s->current_color[0] = tmp[0]; s->current_color[1] = tmp[1]; s->current_color[2] = tmp[2]; s->current_color[3] = tmp[3];
     }
-    if (s->secondary_array.enabled) {
+    if (s->secondary_array.enabled && s->secondary_array.set && !s->secondary_array.buffer) {
         ffp_fetch(s->secondary_array.type, s->secondary_array.ptr, s->secondary_array.stride, i, 3, tmp, true);
         s->current_secondary[0] = tmp[0]; s->current_secondary[1] = tmp[1]; s->current_secondary[2] = tmp[2];
     }
-    if (s->fog_array.enabled) {
+    if (s->fog_array.enabled && s->fog_array.set && !s->fog_array.buffer) {
         ffp_fetch(s->fog_array.type, s->fog_array.ptr, s->fog_array.stride, i, 1, tmp, false);
         s->current_fogcoord = tmp[0];
     }
     for (u = 0; u < FFP_MAX_TEX; u++) {
-        if (s->texcoord_array[u].enabled) {
+        if (s->texcoord_array[u].enabled && s->texcoord_array[u].set && !s->texcoord_array[u].buffer) {
             ffp_fetch(s->texcoord_array[u].type, s->texcoord_array[u].ptr, s->texcoord_array[u].stride, i, s->texcoord_array[u].size, tmp, false);
             if (s->texcoord_array[u].size < 4) tmp[3] = 1.0f;
             s->current_texcoord[u][0] = tmp[0]; s->current_texcoord[u][1] = tmp[1];

@@ -8,6 +8,7 @@
 #include "vgpu_shaderconv/shaderconv.h"
 #include "glsl_optimizer/src/code/c_wrapper.h"
 #include <GLES3/gl3.h>
+#include <ctype.h>
 #include <string.h>
 #include <stdio.h>
 #include "string_utils.h"
@@ -320,6 +321,80 @@ void glDeleteShader(GLuint shader) {
     free(old_shaderinfo);
 }
 
+static bool ident_char(char c) {
+    return isalnum((unsigned char)c) || c == '_';
+}
+
+/* Counts whole-token occurrences, so gl_FragColorEXT does not match gl_FragColor. */
+static int count_identifier(const char* source, const char* name) {
+    size_t n = strlen(name);
+    int count = 0;
+    for(const char* p = source; (p = strstr(p, name)) != NULL; p += n) {
+        if(p > source && ident_char(p[-1])) continue;
+        if(ident_char(p[n])) continue;
+        count++;
+    }
+    return count;
+}
+
+/* Renames whole-token occurrences of name to repl, growing the buffer as needed. */
+static GLchar* rename_identifier(GLchar* source, int* length, const char* name, const char* repl) {
+    int count = count_identifier(source, name);
+    if(count == 0) return source;
+    size_t n = strlen(name), r = strlen(repl);
+    source = gl4es_resize_if_needed(source, length, (int)((r - n) * count));
+    for(char* p = source; (p = strstr(p, name)) != NULL; ) {
+        if((p > source && ident_char(p[-1])) || ident_char(p[n])) { p += n; continue; }
+        memmove(p + r, p + n, strlen(p + n) + 1);
+        memcpy(p, repl, r);
+        p += r;
+    }
+    return source;
+}
+
+/* Offset where a global declaration may go: past the leading #directives and
+ * precision statements, before any real code. */
+static int declaration_insert_point(const char* source) {
+    int i = 0;
+    while(source[i] != '\0') {
+        int lineStart = i;
+        while(source[i] == ' ' || source[i] == '\t') i++;
+        bool directive = source[i] == '#';
+        bool precision = strncmp(&source[i], "precision", 9) == 0;
+        if(!directive && !precision) return lineStart;
+        while(source[i] != '\n' && source[i] != '\0') i++;
+        if(source[i] == '\0') return i;
+        i++;
+    }
+    return i;
+}
+
+/* The Mesa converter resolves gl_FragColor and gl_FragData while parsing a
+ * pre-ES-3.00 shader but prints them back out verbatim, so a #version 120
+ * shader reaches the driver still naming builtins that ES 3.x dropped.
+ * Declare them as real fragment outputs instead. */
+static GLchar* fixup_legacy_frag_outputs(GLchar* source) {
+    int length = (int)strlen(source) + 1;
+    bool has_color = count_identifier(source, "gl_FragColor") > 0;
+    bool has_data = count_identifier(source, "gl_FragData") > 0;
+    if(!has_color && !has_data) return source;
+
+    char decl[96] = { 0 };
+    if(has_color) strcat(decl, "out highp vec4 ltw_FragColor;\n");
+    if(has_data) snprintf(decl + strlen(decl), sizeof(decl) - strlen(decl),
+                          "out highp vec4 ltw_FragData[%d];\n", MAX_DRAWBUFFERS);
+
+    if(has_data) source = rename_identifier(source, &length, "gl_FragData", "ltw_FragData");
+    if(has_color) source = rename_identifier(source, &length, "gl_FragColor", "ltw_FragColor");
+
+    int at = declaration_insert_point(source);
+    size_t add = strlen(decl);
+    source = gl4es_resize_if_needed(source, &length, (int)add);
+    memmove(&source[at + add], &source[at], strlen(&source[at]) + 1);
+    memcpy(&source[at], decl, add);
+    return source;
+}
+
 void glShaderSource(GLuint shader, GLsizei count, const GLchar *const*string, const GLint *length) {
     if(!current_context) return;
     shader_info_t* shader_info = unordered_map_get(current_context->shader_map, (void*)shader);
@@ -341,6 +416,9 @@ void glShaderSource(GLuint shader, GLsizei count, const GLchar *const*string, co
 
 #undef SRC_LEN
     GLchar* new_source = optimize_shader(target_string, shader_info->shader_type, 460, current_context->shader_version);
+    if(new_source != NULL && shader_info->shader_type == GL_FRAGMENT_SHADER) {
+        new_source = fixup_legacy_frag_outputs(new_source);
+    }
     if(new_source != NULL) {
         find_constant_uniforms(shader_info, new_source);
     }
