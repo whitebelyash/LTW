@@ -32,6 +32,13 @@ bool ffp_handle_getintegerv(GLenum pname, GLint* data);
 bool ffp_handle_getfloatv(GLenum pname, GLfloat* data);
 bool ffp_handle_getdoublev(GLenum pname, GLdouble* data);
 
+/* Returns true when fixed-function state is actively driving the next draw. */
+bool ffp_draw_active(void);
+
+/* Intercepts glDrawElementsBaseVertex while fixed-function state is active.
+ * Returns true when the draw was handled. */
+bool ffp_handle_draw_elements_base_vertex(GLenum mode, GLsizei count, GLenum type, const void* indices, GLint basevertex);
+
 /* Fills the version/vendor strings used when compatibility mode is active. */
 const char* ffp_get_version_string(void);
 const char* ffp_get_shading_language_string(void);

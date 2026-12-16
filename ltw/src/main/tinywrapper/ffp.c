@@ -338,6 +338,7 @@ typedef struct {
     int env_mode[FFP_MAX_TEX];
     float env_color[FFP_MAX_TEX][4];
     int gen_mode[4][FFP_MAX_TEX];          /* [s/t/r/q][unit] */
+    int gen_enabled[4][FFP_MAX_TEX];
     float gen_object[4][FFP_MAX_TEX][4];   /* [comp][unit][4] */
     float gen_eye[4][FFP_MAX_TEX][4];
 } ffp_texture_state_t;
@@ -434,7 +435,7 @@ typedef struct {
 typedef struct {
     int op;
     int i0, i1, i2;
-    float f[8];
+    float f[16];
 } ffp_cmd_t;
 
 typedef struct {
@@ -466,10 +467,16 @@ typedef struct {
     GLint matSpecular;
     GLint matEmission;
     GLint matShininess;
+    GLint matBackAmbient;
+    GLint matBackDiffuse;
+    GLint matBackSpecular;
+    GLint matBackEmission;
+    GLint matBackShininess;
     GLint globalAmbient;
     GLint localViewer;
     GLint twoSided;
     GLint colorMaterial;
+    GLint colorMaterialFace;
     GLint colorMaterialMode;
     GLint colorSum;
     GLint fogEnabled;
@@ -485,12 +492,15 @@ typedef struct {
     GLint texGenS;
     GLint texGenT;
     GLint texGenR;
+    GLint texGenQ;
     GLint texGenObjS;
     GLint texGenObjT;
     GLint texGenObjR;
+    GLint texGenObjQ;
     GLint texGenEyeS;
     GLint texGenEyeT;
     GLint texGenEyeR;
+    GLint texGenEyeQ;
     GLint envMode;
     GLint envColor;
     GLint alphaTest;
@@ -502,11 +512,17 @@ typedef struct {
     GLint texCube[FFP_MAX_TEX];
 } ffp_uniforms_t;
 
+#define FFP_TEX_MASK_COUNT (1 << FFP_MAX_TEX)
+
 typedef struct {
     ffp_state_t state;
     bool ff_in_use;
     GLuint program;
+    ffp_uniforms_t loc;
     bool program_failed;
+    GLuint program_cache[FFP_TEX_MASK_COUNT];
+    ffp_uniforms_t loc_cache[FFP_TEX_MASK_COUNT];
+    bool program_failed_cache[FFP_TEX_MASK_COUNT];
 
     GLuint imm_vbo;
     ffp_vert_t* imm_verts;
@@ -517,12 +533,13 @@ typedef struct {
     GLuint* idx_scratch;
     int idx_capacity;
 
-    ffp_uniforms_t loc;
     ffp_dlist_t* dlists;
     int dlists_capacity;
 
     bool recording;
+    bool record_execute;
     int record_list;
+    GLuint list_base;
 
     ffp_state_t* attrib_stack;
     int attrib_stack_top;
@@ -612,10 +629,65 @@ static void mat3_normal_matrix(const float* m, float* out) {
     inv[6] = C * det;
     inv[7] = -(a * h - b * g) * det;
     inv[8] = (a * e - b * d) * det;
-    /* Store as column-major (index = col*3 + row) => transpose. */
-    out[0] = inv[0]; out[1] = inv[3]; out[2] = inv[6];
-    out[3] = inv[1]; out[4] = inv[4]; out[5] = inv[7];
-    out[6] = inv[2]; out[7] = inv[5]; out[8] = inv[8];
+    /* Row-major transpose(inverse) is column-major inverse. */
+    memcpy(out, inv, sizeof(inv));
+}
+
+/* Invert a column-major 4x4 matrix. Returns false if singular. */
+static bool mat4_invert(float* out, const float* m) {
+    float inv[16];
+    float det;
+    inv[0] = m[5] * m[10] * m[15] - m[5] * m[11] * m[14] - m[9] * m[6] * m[15] +
+             m[9] * m[7] * m[14] + m[13] * m[6] * m[11] - m[13] * m[7] * m[10];
+    inv[4] = -m[4] * m[10] * m[15] + m[4] * m[11] * m[14] + m[8] * m[6] * m[15] -
+             m[8] * m[7] * m[14] - m[12] * m[6] * m[11] + m[12] * m[7] * m[10];
+    inv[8] = m[4] * m[9] * m[15] - m[4] * m[11] * m[13] - m[8] * m[5] * m[15] +
+             m[8] * m[7] * m[13] + m[12] * m[5] * m[11] - m[12] * m[7] * m[9];
+    inv[12] = -m[4] * m[9] * m[14] + m[4] * m[10] * m[13] + m[8] * m[5] * m[14] -
+              m[8] * m[6] * m[13] - m[12] * m[5] * m[10] + m[12] * m[6] * m[9];
+    inv[1] = -m[1] * m[10] * m[15] + m[1] * m[11] * m[14] + m[9] * m[2] * m[15] -
+             m[9] * m[3] * m[14] - m[13] * m[2] * m[11] + m[13] * m[3] * m[10];
+    inv[5] = m[0] * m[10] * m[15] - m[0] * m[11] * m[14] - m[8] * m[2] * m[15] +
+             m[8] * m[3] * m[14] + m[12] * m[2] * m[11] - m[12] * m[3] * m[10];
+    inv[9] = -m[0] * m[9] * m[15] + m[0] * m[11] * m[13] + m[8] * m[1] * m[15] -
+             m[8] * m[3] * m[13] - m[12] * m[1] * m[11] + m[12] * m[3] * m[9];
+    inv[13] = m[0] * m[9] * m[14] - m[0] * m[10] * m[13] - m[8] * m[1] * m[14] +
+              m[8] * m[2] * m[13] + m[12] * m[1] * m[10] - m[12] * m[2] * m[9];
+    inv[2] = m[1] * m[6] * m[15] - m[1] * m[7] * m[14] - m[5] * m[2] * m[15] +
+             m[5] * m[3] * m[14] + m[13] * m[2] * m[7] - m[13] * m[3] * m[6];
+    inv[6] = -m[0] * m[6] * m[15] + m[0] * m[7] * m[14] + m[4] * m[2] * m[15] -
+             m[4] * m[3] * m[14] - m[12] * m[2] * m[7] + m[12] * m[3] * m[6];
+    inv[10] = m[0] * m[5] * m[15] - m[0] * m[7] * m[13] - m[4] * m[1] * m[15] +
+              m[4] * m[3] * m[13] + m[12] * m[1] * m[7] - m[12] * m[3] * m[5];
+    inv[14] = -m[0] * m[5] * m[14] + m[0] * m[6] * m[13] + m[4] * m[1] * m[14] -
+              m[4] * m[2] * m[13] - m[12] * m[1] * m[6] + m[12] * m[2] * m[5];
+    inv[3] = -m[1] * m[6] * m[11] + m[1] * m[7] * m[10] + m[5] * m[2] * m[11] -
+             m[5] * m[3] * m[10] - m[9] * m[2] * m[7] + m[9] * m[3] * m[6];
+    inv[7] = m[0] * m[6] * m[11] - m[0] * m[7] * m[10] - m[4] * m[2] * m[11] +
+             m[4] * m[3] * m[10] + m[8] * m[2] * m[7] - m[8] * m[3] * m[6];
+    inv[11] = -m[0] * m[5] * m[11] + m[0] * m[7] * m[9] + m[4] * m[1] * m[11] -
+              m[4] * m[3] * m[9] - m[8] * m[1] * m[7] + m[8] * m[3] * m[5];
+    inv[15] = m[0] * m[5] * m[10] - m[0] * m[6] * m[9] - m[4] * m[1] * m[10] +
+              m[4] * m[2] * m[9] + m[8] * m[1] * m[6] - m[8] * m[2] * m[5];
+    det = m[0] * inv[0] + m[1] * inv[4] + m[2] * inv[8] + m[3] * inv[12];
+    if (fabsf(det) < 1e-12f) return false;
+    det = 1.0f / det;
+    for (int i = 0; i < 16; i++) out[i] = inv[i] * det;
+    return true;
+}
+
+/* Transform an object-space plane equation into eye coordinates:
+ * p_eye = inverse(modelview)^T * p_obj. */
+static void mat4_transform_plane_eye(const float* m, const float* p, float* out) {
+    float inv[16];
+    if (!mat4_invert(inv, m)) {
+        memcpy(out, p, sizeof(float) * 4);
+        return;
+    }
+    for (int i = 0; i < 4; i++) {
+        out[i] = inv[i * 4 + 0] * p[0] + inv[i * 4 + 1] * p[1] +
+                 inv[i * 4 + 2] * p[2] + inv[i * 4 + 3] * p[3];
+    }
 }
 
 static void mat4_ortho(float* m, double l, double r, double b, double t, double n, double f) {
@@ -697,16 +769,28 @@ static void state_default(ffp_state_t* s) {
     s->fog_start = 0.0f;
     s->fog_end = 1.0f;
     s->fog_density = 1.0f;
+    s->fog_coord_src = GL_FRAGMENT_DEPTH;
     s->alpha_func = GL_ALWAYS;
     s->alpha_ref = 0.0f;
     s->shade_model = GL_SMOOTH;
     s->active_texture = GL_TEXTURE0;
     s->client_active_texture = GL_TEXTURE0;
+    s->color_material_face = GL_FRONT_AND_BACK;
     s->color_material_mode = GL_AMBIENT_AND_DIFFUSE;
     for (u = 0; u < FFP_MAX_TEX; u++) {
+        int comp;
         s->tex.env_mode[u] = GL_MODULATE;
         s->tex.env_color[u][0] = s->tex.env_color[u][1] = s->tex.env_color[u][2] = s->tex.env_color[u][3] = 0.0f;
         s->tex.target[u] = 0;
+        for (comp = 0; comp < 4; comp++) {
+            /* GL initial state: eye linear generation mode, disabled. */
+            s->tex.gen_mode[comp][u] = 2;
+            s->tex.gen_enabled[comp][u] = 0;
+        }
+        s->tex.gen_object[0][u][0] = 1.0f;
+        s->tex.gen_object[1][u][1] = 1.0f;
+        s->tex.gen_eye[0][u][0] = 1.0f;
+        s->tex.gen_eye[1][u][1] = 1.0f;
     }
 }
 
@@ -725,17 +809,21 @@ static const char* FFP_VERTEX_SHADER =
 "uniform mat3 uNormalMatrix;\n"
 "uniform bool uNormalize;\n"
 "uniform bool uColorSum;\n"
+"uniform bool uFogCoordEnabled;\n"
 "uniform bool uTexEnabled[MAX_TEX];\n"
 "uniform mat4 uTexMatrix[MAX_TEX];\n"
 "uniform int uTexGenS[MAX_TEX];\n"
 "uniform int uTexGenT[MAX_TEX];\n"
 "uniform int uTexGenR[MAX_TEX];\n"
+"uniform int uTexGenQ[MAX_TEX];\n"
 "uniform vec4 uTexGenObjS[MAX_TEX];\n"
 "uniform vec4 uTexGenObjT[MAX_TEX];\n"
 "uniform vec4 uTexGenObjR[MAX_TEX];\n"
+"uniform vec4 uTexGenObjQ[MAX_TEX];\n"
 "uniform vec4 uTexGenEyeS[MAX_TEX];\n"
 "uniform vec4 uTexGenEyeT[MAX_TEX];\n"
 "uniform vec4 uTexGenEyeR[MAX_TEX];\n"
+"uniform vec4 uTexGenEyeQ[MAX_TEX];\n"
 "uniform int uNumClipPlanes;\n"
 "uniform vec4 uClipPlanes[6];\n"
 "in vec4 aPosition;\n"
@@ -764,11 +852,19 @@ static const char* FFP_VERTEX_SHADER =
 "    if (comp == 1) return r.y / m + 0.5;\n"
 "    return 0.0;\n"
 "  }\n"
-"  if (mode == 4 || mode == 5) {\n"
+"  if (mode == 4) {\n"
 "    if (comp == 0) return r.x;\n"
 "    if (comp == 1) return r.y;\n"
-"    return r.z;\n"
+"    if (comp == 2) return r.z;\n"
+"    return 1.0;\n"
 "  }\n"
+"  if (mode == 5) {\n"
+"    if (comp == 0) return N.x;\n"
+"    if (comp == 1) return N.y;\n"
+"    if (comp == 2) return N.z;\n"
+"    return 1.0;\n"
+"  }\n"
+"  if (mode == 3 && comp == 3) return 1.0;\n"
 "  return 0.0;\n"
 "}\n"
 "void main() {\n"
@@ -780,6 +876,7 @@ static const char* FFP_VERTEX_SHADER =
 "     GL_TWO_SIDE normal flip. Only the inputs it needs are interpolated. */\n"
 "  vEyePos = eyePos;\n"
 "  vNormal = N;\n"
+"  vFogFragCoord = uFogCoordEnabled ? aFogCoord : -eyePos.z;\n"
 "  vColor = clamp(aColor, 0.0, 1.0);\n"
 "  vSecondary = uColorSum ? aSecondaryColor : vec4(0.0);\n"
 "  vec3 viewDir = normalize(-eyePos.xyz);\n"
@@ -789,21 +886,25 @@ static const char* FFP_VERTEX_SHADER =
 "  if (uTexGenS[0] != 0) tc.x = genOne(0, uTexGenS[0], uTexGenObjS[0], uTexGenEyeS[0], objPos, eyePos, Nn_l, viewDir);\n"
 "  if (uTexGenT[0] != 0) tc.y = genOne(1, uTexGenT[0], uTexGenObjT[0], uTexGenEyeT[0], objPos, eyePos, Nn_l, viewDir);\n"
 "  if (uTexGenR[0] != 0) tc.z = genOne(2, uTexGenR[0], uTexGenObjR[0], uTexGenEyeR[0], objPos, eyePos, Nn_l, viewDir);\n"
+"  if (uTexGenQ[0] != 0) tc.w = genOne(3, uTexGenQ[0], uTexGenObjQ[0], uTexGenEyeQ[0], objPos, eyePos, Nn_l, viewDir);\n"
 "  vTexCoord[0] = uTexMatrix[0] * tc;\n"
 "  tc = aTexCoord1;\n"
 "  if (uTexGenS[1] != 0) tc.x = genOne(0, uTexGenS[1], uTexGenObjS[1], uTexGenEyeS[1], objPos, eyePos, Nn_l, viewDir);\n"
 "  if (uTexGenT[1] != 0) tc.y = genOne(1, uTexGenT[1], uTexGenObjT[1], uTexGenEyeT[1], objPos, eyePos, Nn_l, viewDir);\n"
 "  if (uTexGenR[1] != 0) tc.z = genOne(2, uTexGenR[1], uTexGenObjR[1], uTexGenEyeR[1], objPos, eyePos, Nn_l, viewDir);\n"
+"  if (uTexGenQ[1] != 0) tc.w = genOne(3, uTexGenQ[1], uTexGenObjQ[1], uTexGenEyeQ[1], objPos, eyePos, Nn_l, viewDir);\n"
 "  vTexCoord[1] = uTexMatrix[1] * tc;\n"
 "  tc = aTexCoord2;\n"
 "  if (uTexGenS[2] != 0) tc.x = genOne(0, uTexGenS[2], uTexGenObjS[2], uTexGenEyeS[2], objPos, eyePos, Nn_l, viewDir);\n"
 "  if (uTexGenT[2] != 0) tc.y = genOne(1, uTexGenT[2], uTexGenObjT[2], uTexGenEyeT[2], objPos, eyePos, Nn_l, viewDir);\n"
 "  if (uTexGenR[2] != 0) tc.z = genOne(2, uTexGenR[2], uTexGenObjR[2], uTexGenEyeR[2], objPos, eyePos, Nn_l, viewDir);\n"
+"  if (uTexGenQ[2] != 0) tc.w = genOne(3, uTexGenQ[2], uTexGenObjQ[2], uTexGenEyeQ[2], objPos, eyePos, Nn_l, viewDir);\n"
 "  vTexCoord[2] = uTexMatrix[2] * tc;\n"
 "  tc = aTexCoord3;\n"
 "  if (uTexGenS[3] != 0) tc.x = genOne(0, uTexGenS[3], uTexGenObjS[3], uTexGenEyeS[3], objPos, eyePos, Nn_l, viewDir);\n"
 "  if (uTexGenT[3] != 0) tc.y = genOne(1, uTexGenT[3], uTexGenObjT[3], uTexGenEyeT[3], objPos, eyePos, Nn_l, viewDir);\n"
 "  if (uTexGenR[3] != 0) tc.z = genOne(2, uTexGenR[3], uTexGenObjR[3], uTexGenEyeR[3], objPos, eyePos, Nn_l, viewDir);\n"
+"  if (uTexGenQ[3] != 0) tc.w = genOne(3, uTexGenQ[3], uTexGenObjQ[3], uTexGenEyeQ[3], objPos, eyePos, Nn_l, viewDir);\n"
 "  vTexCoord[3] = uTexMatrix[3] * tc;\n"
 "  vClipDist[0] = (0 < uNumClipPlanes) ? dot(uClipPlanes[0], eyePos) : 1.0;\n"
 "  vClipDist[1] = (1 < uNumClipPlanes) ? dot(uClipPlanes[1], eyePos) : 1.0;\n"
@@ -826,16 +927,28 @@ static const char* FFP_FRAGMENT_SHADER_FIXED =
 "in float vClipDist[6];\n"
 "in vec4 vEyePos;\n"
 "in vec3 vNormal;\n"
+"uniform bool uNormalize;\n"
 "uniform bool uTexEnabled[4];\n"
-"uniform int uTexTarget[4];\n"
-"uniform sampler2D uTex2D0;\n"
-"uniform sampler2D uTex2D1;\n"
-"uniform sampler2D uTex2D2;\n"
-"uniform sampler2D uTex2D3;\n"
+"#if FFP_TEX0_CUBE\n"
 "uniform samplerCube uTexCube0;\n"
+"#else\n"
+"uniform sampler2D uTex2D0;\n"
+"#endif\n"
+"#if FFP_TEX1_CUBE\n"
 "uniform samplerCube uTexCube1;\n"
+"#else\n"
+"uniform sampler2D uTex2D1;\n"
+"#endif\n"
+"#if FFP_TEX2_CUBE\n"
 "uniform samplerCube uTexCube2;\n"
+"#else\n"
+"uniform sampler2D uTex2D2;\n"
+"#endif\n"
+"#if FFP_TEX3_CUBE\n"
 "uniform samplerCube uTexCube3;\n"
+"#else\n"
+"uniform sampler2D uTex2D3;\n"
+"#endif\n"
 "uniform int uEnvMode[4];\n"
 "uniform vec4 uEnvColor[4];\n"
 "uniform bool uAlphaTest;\n"
@@ -869,12 +982,34 @@ static const char* FFP_FRAGMENT_SHADER_FIXED =
 "uniform vec4 uMatSpecular;\n"
 "uniform vec4 uMatEmission;\n"
 "uniform float uMatShininess;\n"
+"uniform vec4 uMatBackAmbient;\n"
+"uniform vec4 uMatBackDiffuse;\n"
+"uniform vec4 uMatBackSpecular;\n"
+"uniform vec4 uMatBackEmission;\n"
+"uniform float uMatBackShininess;\n"
+"uniform int uColorMaterialFace;\n"
 "uniform vec4 uGlobalAmbient;\n"
 "out vec4 fragColor;\n"
-"vec4 sampleTex0(vec4 tc) { if (uTexTarget[0] == 1) return texture(uTexCube0, tc.xyz); return texture(uTex2D0, tc.xy / tc.w); }\n"
-"vec4 sampleTex1(vec4 tc) { if (uTexTarget[1] == 1) return texture(uTexCube1, tc.xyz); return texture(uTex2D1, tc.xy / tc.w); }\n"
-"vec4 sampleTex2(vec4 tc) { if (uTexTarget[2] == 1) return texture(uTexCube2, tc.xyz); return texture(uTex2D2, tc.xy / tc.w); }\n"
-"vec4 sampleTex3(vec4 tc) { if (uTexTarget[3] == 1) return texture(uTexCube3, tc.xyz); return texture(uTex2D3, tc.xy / tc.w); }\n"
+"#if FFP_TEX0_CUBE\n"
+"vec4 sampleTex0(vec4 tc) { return texture(uTexCube0, tc.xyz); }\n"
+"#else\n"
+"vec4 sampleTex0(vec4 tc) { return texture(uTex2D0, tc.xy / tc.w); }\n"
+"#endif\n"
+"#if FFP_TEX1_CUBE\n"
+"vec4 sampleTex1(vec4 tc) { return texture(uTexCube1, tc.xyz); }\n"
+"#else\n"
+"vec4 sampleTex1(vec4 tc) { return texture(uTex2D1, tc.xy / tc.w); }\n"
+"#endif\n"
+"#if FFP_TEX2_CUBE\n"
+"vec4 sampleTex2(vec4 tc) { return texture(uTexCube2, tc.xyz); }\n"
+"#else\n"
+"vec4 sampleTex2(vec4 tc) { return texture(uTex2D2, tc.xy / tc.w); }\n"
+"#endif\n"
+"#if FFP_TEX3_CUBE\n"
+"vec4 sampleTex3(vec4 tc) { return texture(uTexCube3, tc.xyz); }\n"
+"#else\n"
+"vec4 sampleTex3(vec4 tc) { return texture(uTex2D3, tc.xy / tc.w); }\n"
+"#endif\n"
 "vec4 applyEnv(vec4 c, vec4 t, int mode, vec4 envColor) {\n"
 "  if (mode == 0x2100) return c * t;\n"
 "  else if (mode == 0x2101) return vec4(mix(c.rgb, t.rgb, t.a), c.a);\n"
@@ -887,21 +1022,45 @@ static const char* FFP_FRAGMENT_SHADER_FIXED =
 "  vec4 color = vColor;\n"
 "  if (uLighting) {\n"
 "    vec3 P = vEyePos.xyz;\n"
-"    vec3 N = normalize(vNormal);\n"
-"    /* GL_TWO_SIDE lights back faces with the normal reversed. Without this\n"
-"       anything seen from behind (the first person hand, entity back faces)\n"
-"       is lit by a normal pointing away and comes out black. */\n"
-"    if (uTwoSided && !gl_FrontFacing) N = -N;\n"
+"    vec3 N = uNormalize ? normalize(vNormal) : vNormal;\n"
+"    /* GL_TWO_SIDE lights back faces with the normal reversed and the back\n"
+"       material. Without this anything seen from behind (the first person\n"
+"       hand, entity back faces) is lit by a normal pointing away. */\n"
+"    bool backFace = uTwoSided && !gl_FrontFacing;\n"
+"    if (backFace) N = -N;\n"
 "    vec4 matAmb = uMatAmbient;\n"
 "    vec4 matDif = uMatDiffuse;\n"
 "    vec4 matSpec = uMatSpecular;\n"
 "    vec4 matEmis = uMatEmission;\n"
+"    float matShin = uMatShininess;\n"
+"    vec4 backAmb = uMatBackAmbient;\n"
+"    vec4 backDif = uMatBackDiffuse;\n"
+"    vec4 backSpec = uMatBackSpecular;\n"
+"    vec4 backEmis = uMatBackEmission;\n"
+"    float backShin = uMatBackShininess;\n"
 "    if (uColorMaterial) {\n"
-"      if (uColorMaterialMode == 0x1200) matAmb = color;\n"
-"      else if (uColorMaterialMode == 0x1201) matDif = color;\n"
-"      else if (uColorMaterialMode == 0x1202) matSpec = color;\n"
-"      else if (uColorMaterialMode == 0x1600) matEmis = color;\n"
-"      else { matAmb = color; matDif = color; }\n"
+"      bool fronts = (uColorMaterialFace == 0x0404 || uColorMaterialFace == 0x0408);\n"
+"      bool backs = (uColorMaterialFace == 0x0405 || uColorMaterialFace == 0x0408);\n"
+"      if (uColorMaterialMode == 0x1200) {\n"
+"        if (fronts) matAmb = color;\n"
+"        if (backs) backAmb = color;\n"
+"      } else if (uColorMaterialMode == 0x1201) {\n"
+"        if (fronts) matDif = color;\n"
+"        if (backs) backDif = color;\n"
+"      } else if (uColorMaterialMode == 0x1202) {\n"
+"        if (fronts) matSpec = color;\n"
+"        if (backs) backSpec = color;\n"
+"      } else if (uColorMaterialMode == 0x1600) {\n"
+"        if (fronts) matEmis = color;\n"
+"        if (backs) backEmis = color;\n"
+"      } else {\n"
+"        if (fronts) { matAmb = color; matDif = color; }\n"
+"        if (backs) { backAmb = color; backDif = color; }\n"
+"      }\n"
+"    }\n"
+"    if (backFace) {\n"
+"      matAmb = backAmb; matDif = backDif; matSpec = backSpec;\n"
+"      matEmis = backEmis; matShin = backShin;\n"
 "    }\n"
 "    vec3 V = uLocalViewer ? normalize(-P) : vec3(0.0, 0.0, 1.0);\n"
 "    vec4 accum = uGlobalAmbient * matAmb + matEmis;\n"
@@ -919,7 +1078,7 @@ static const char* FFP_FRAGMENT_SHADER_FIXED =
 "      float ndl = max(dot(N, L), 0.0); \\\n"
 "      accum += (uLightAmbient[I] * matAmb + uLightDiffuse[I] * matDif * ndl) * atten; \\\n"
 "      if (ndl > 0.0) { vec3 H = normalize(L + V); \\\n"
-"        float spec = pow(max(dot(N, H), 0.0), max(uMatShininess, 1e-4)); \\\n"
+"        float spec = pow(max(dot(N, H), 0.0), max(matShin, 1e-4)); \\\n"
 "        accum.rgb += (uLightSpecular[I].rgb * matSpec.rgb * spec) * atten; } \\\n"
 "    }\n"
 "  LIGHT_BLOCK(0)\n"
@@ -1024,10 +1183,16 @@ static void ffp_get_uniforms(ffp_context_t* c) {
     l->matSpecular = es3_functions.glGetUniformLocation(p, "uMatSpecular");
     l->matEmission = es3_functions.glGetUniformLocation(p, "uMatEmission");
     l->matShininess = es3_functions.glGetUniformLocation(p, "uMatShininess");
+    l->matBackAmbient = es3_functions.glGetUniformLocation(p, "uMatBackAmbient");
+    l->matBackDiffuse = es3_functions.glGetUniformLocation(p, "uMatBackDiffuse");
+    l->matBackSpecular = es3_functions.glGetUniformLocation(p, "uMatBackSpecular");
+    l->matBackEmission = es3_functions.glGetUniformLocation(p, "uMatBackEmission");
+    l->matBackShininess = es3_functions.glGetUniformLocation(p, "uMatBackShininess");
     l->globalAmbient = es3_functions.glGetUniformLocation(p, "uGlobalAmbient");
     l->localViewer = es3_functions.glGetUniformLocation(p, "uLocalViewer");
     l->twoSided = es3_functions.glGetUniformLocation(p, "uTwoSided");
     l->colorMaterial = es3_functions.glGetUniformLocation(p, "uColorMaterial");
+    l->colorMaterialFace = es3_functions.glGetUniformLocation(p, "uColorMaterialFace");
     l->colorMaterialMode = es3_functions.glGetUniformLocation(p, "uColorMaterialMode");
     l->colorSum = es3_functions.glGetUniformLocation(p, "uColorSum");
     l->fogEnabled = es3_functions.glGetUniformLocation(p, "uFogEnabled");
@@ -1043,12 +1208,15 @@ static void ffp_get_uniforms(ffp_context_t* c) {
     l->texGenS = es3_functions.glGetUniformLocation(p, "uTexGenS");
     l->texGenT = es3_functions.glGetUniformLocation(p, "uTexGenT");
     l->texGenR = es3_functions.glGetUniformLocation(p, "uTexGenR");
+    l->texGenQ = es3_functions.glGetUniformLocation(p, "uTexGenQ");
     l->texGenObjS = es3_functions.glGetUniformLocation(p, "uTexGenObjS");
     l->texGenObjT = es3_functions.glGetUniformLocation(p, "uTexGenObjT");
     l->texGenObjR = es3_functions.glGetUniformLocation(p, "uTexGenObjR");
+    l->texGenObjQ = es3_functions.glGetUniformLocation(p, "uTexGenObjQ");
     l->texGenEyeS = es3_functions.glGetUniformLocation(p, "uTexGenEyeS");
     l->texGenEyeT = es3_functions.glGetUniformLocation(p, "uTexGenEyeT");
     l->texGenEyeR = es3_functions.glGetUniformLocation(p, "uTexGenEyeR");
+    l->texGenEyeQ = es3_functions.glGetUniformLocation(p, "uTexGenEyeQ");
     l->envMode = es3_functions.glGetUniformLocation(p, "uEnvMode");
     l->envColor = es3_functions.glGetUniformLocation(p, "uEnvColor");
     l->alphaTest = es3_functions.glGetUniformLocation(p, "uAlphaTest");
@@ -1064,14 +1232,63 @@ static void ffp_get_uniforms(ffp_context_t* c) {
     }
 }
 
+static int ffp_tex_mask(ffp_context_t* c) {
+    int mask = 0;
+    int i;
+    for (i = 0; i < FFP_MAX_TEX; i++) {
+        if (c->state.tex.target[i]) mask |= (1 << i);
+    }
+    return mask & (FFP_TEX_MASK_COUNT - 1);
+}
+
+static char* ffp_build_fragment_source(int mask) {
+    static const char version[] = "#version 300 es\n";
+    size_t vlen = sizeof(version) - 1;
+    const char* body = FFP_FRAGMENT_SHADER_FIXED;
+    char defs[256];
+    int dlen;
+    size_t blen;
+    char* src;
+    if (strncmp(body, version, vlen) == 0) body += vlen;
+    dlen = snprintf(defs, sizeof(defs),
+                    "#define FFP_TEX0_CUBE %d\n"
+                    "#define FFP_TEX1_CUBE %d\n"
+                    "#define FFP_TEX2_CUBE %d\n"
+                    "#define FFP_TEX3_CUBE %d\n",
+                    (mask >> 0) & 1, (mask >> 1) & 1,
+                    (mask >> 2) & 1, (mask >> 3) & 1);
+    blen = strlen(body);
+    src = malloc(vlen + (size_t)dlen + blen + 1);
+    if (!src) return NULL;
+    memcpy(src, version, vlen);
+    memcpy(src + vlen, defs, (size_t)dlen);
+    memcpy(src + vlen + dlen, body, blen + 1);
+    return src;
+}
+
 static void ffp_ensure_program(ffp_context_t* c) {
-    if (c->program != 0 || c->program_failed) return;
+    int mask = ffp_tex_mask(c);
+    if (c->program_cache[mask] != 0) {
+        c->program = c->program_cache[mask];
+        c->loc = c->loc_cache[mask];
+        c->program_failed = false;
+        return;
+    }
+    if (c->program_failed_cache[mask]) {
+        c->program = 0;
+        c->program_failed = true;
+        return;
+    }
+    char* frag_src = ffp_build_fragment_source(mask);
     GLuint vs = ffp_compile(GL_VERTEX_SHADER, FFP_VERTEX_SHADER);
-    GLuint fs = ffp_compile(GL_FRAGMENT_SHADER, FFP_FRAGMENT_SHADER_FIXED);
+    GLuint fs = ffp_compile(GL_FRAGMENT_SHADER, frag_src ? frag_src : FFP_FRAGMENT_SHADER_FIXED);
+    free(frag_src);
     if (!vs || !fs) {
         if (vs) es3_functions.glDeleteShader(vs);
         if (fs) es3_functions.glDeleteShader(fs);
+        c->program_failed_cache[mask] = true;
         c->program_failed = true;
+        c->program = 0;
         printf("LTW-FFP: failed to build the fixed-function shader\n");
         fflush(stdout);
         return;
@@ -1108,13 +1325,19 @@ static void ffp_ensure_program(ffp_context_t* c) {
             free(log);
         }
         es3_functions.glDeleteProgram(p);
+        c->program_failed_cache[mask] = true;
         c->program_failed = true;
+        c->program = 0;
         return;
     }
     c->program = p;
+    c->program_failed = false;
     ffp_get_uniforms(c);
+    c->program_cache[mask] = p;
+    c->loc_cache[mask] = c->loc;
+    c->program_failed_cache[mask] = false;
     if (ffp_trace_on()) {
-        FFP_TRACE("LTW-FFP: program %u linked OK\n", c->program);
+        FFP_TRACE("LTW-FFP: program %u (texmask %d) linked OK\n", c->program, mask);
         FFP_TRACE("LTW-FFP:   uModelView=%d uProjection=%d uLighting=%d uTexEnabled=%d uEnvMode=%d uNumLights=%d uNormalize=%d\n",
                c->loc.modelView, c->loc.projection, c->loc.lighting, c->loc.texEnabled,
                c->loc.envMode, c->loc.numLights, c->loc.normalize);
@@ -1175,6 +1398,8 @@ __attribute__((constructor)) void ffp_constructor(void) {
 /* Display list recording                                                    */
 /* ------------------------------------------------------------------------- */
 
+static void ffp_exec_cmd(ffp_context_t* c, const ffp_cmd_t* cmd);
+
 static void ffp_record(ffp_context_t* c, int op, int i0, int i1, int i2, const float* f, int nf) {
     ffp_dlist_t* dl;
     ffp_cmd_t* cmd;
@@ -1203,8 +1428,17 @@ static void ffp_record(ffp_context_t* c, int op, int i0, int i1, int i2, const f
     cmd->i0 = i0;
     cmd->i1 = i1;
     cmd->i2 = i2;
-    if (nf > 8) nf = 8;
+    if (nf > 16) nf = 16;
     if (f) memcpy(cmd->f, f, sizeof(float) * nf);
+    if (c->record_execute) {
+        bool saved_recording = c->recording;
+        int saved_list = c->record_list;
+        c->recording = false;
+        c->record_list = -1;
+        ffp_exec_cmd(c, cmd);
+        c->recording = saved_recording;
+        c->record_list = saved_list;
+    }
 }
 
 static void ffp_replay(ffp_context_t* c, int list);
@@ -1312,10 +1546,16 @@ static void ffp_upload_uniforms(ffp_context_t* c) {
     es3_functions.glUniform4fv(l->matSpecular, 1, s->material_front.specular);
     es3_functions.glUniform4fv(l->matEmission, 1, s->material_front.emission);
     es3_functions.glUniform1f(l->matShininess, s->material_front.shininess);
+    es3_functions.glUniform4fv(l->matBackAmbient, 1, s->material_back.ambient);
+    es3_functions.glUniform4fv(l->matBackDiffuse, 1, s->material_back.diffuse);
+    es3_functions.glUniform4fv(l->matBackSpecular, 1, s->material_back.specular);
+    es3_functions.glUniform4fv(l->matBackEmission, 1, s->material_back.emission);
+    es3_functions.glUniform1f(l->matBackShininess, s->material_back.shininess);
     es3_functions.glUniform4fv(l->globalAmbient, 1, s->light.model_ambient);
     es3_functions.glUniform1i(l->localViewer, s->light.local_viewer);
     es3_functions.glUniform1i(l->twoSided, s->light.two_side);
     es3_functions.glUniform1i(l->colorMaterial, s->color_material);
+    es3_functions.glUniform1i(l->colorMaterialFace, s->color_material_face);
     es3_functions.glUniform1i(l->colorMaterialMode, s->color_material_mode);
     es3_functions.glUniform1i(l->colorSum, s->color_sum);
     es3_functions.glUniform1i(l->fogEnabled, s->fog_enabled);
@@ -1330,15 +1570,27 @@ static void ffp_upload_uniforms(ffp_context_t* c) {
     /* The texture matrix lives in s->texture, which is what glMatrixMode(GL_TEXTURE)
      * and the load/multiply entry points operate on. */
     es3_functions.glUniformMatrix4fv(l->texMatrix, FFP_MAX_TEX, GL_FALSE, (float*)s->texture);
-    es3_functions.glUniform1iv(l->texGenS, FFP_MAX_TEX, s->tex.gen_mode[0]);
-    es3_functions.glUniform1iv(l->texGenT, FFP_MAX_TEX, s->tex.gen_mode[1]);
-    es3_functions.glUniform1iv(l->texGenR, FFP_MAX_TEX, s->tex.gen_mode[2]);
+    {
+        int gen_s[FFP_MAX_TEX], gen_t[FFP_MAX_TEX], gen_r[FFP_MAX_TEX], gen_q[FFP_MAX_TEX];
+        for (i = 0; i < FFP_MAX_TEX; i++) {
+            gen_s[i] = s->tex.gen_enabled[0][i] ? s->tex.gen_mode[0][i] : 0;
+            gen_t[i] = s->tex.gen_enabled[1][i] ? s->tex.gen_mode[1][i] : 0;
+            gen_r[i] = s->tex.gen_enabled[2][i] ? s->tex.gen_mode[2][i] : 0;
+            gen_q[i] = s->tex.gen_enabled[3][i] ? s->tex.gen_mode[3][i] : 0;
+        }
+        es3_functions.glUniform1iv(l->texGenS, FFP_MAX_TEX, gen_s);
+        es3_functions.glUniform1iv(l->texGenT, FFP_MAX_TEX, gen_t);
+        es3_functions.glUniform1iv(l->texGenR, FFP_MAX_TEX, gen_r);
+        es3_functions.glUniform1iv(l->texGenQ, FFP_MAX_TEX, gen_q);
+    }
     es3_functions.glUniform4fv(l->texGenObjS, FFP_MAX_TEX, (float*)s->tex.gen_object[0]);
     es3_functions.glUniform4fv(l->texGenObjT, FFP_MAX_TEX, (float*)s->tex.gen_object[1]);
     es3_functions.glUniform4fv(l->texGenObjR, FFP_MAX_TEX, (float*)s->tex.gen_object[2]);
+    es3_functions.glUniform4fv(l->texGenObjQ, FFP_MAX_TEX, (float*)s->tex.gen_object[3]);
     es3_functions.glUniform4fv(l->texGenEyeS, FFP_MAX_TEX, (float*)s->tex.gen_eye[0]);
     es3_functions.glUniform4fv(l->texGenEyeT, FFP_MAX_TEX, (float*)s->tex.gen_eye[1]);
     es3_functions.glUniform4fv(l->texGenEyeR, FFP_MAX_TEX, (float*)s->tex.gen_eye[2]);
+    es3_functions.glUniform4fv(l->texGenEyeQ, FFP_MAX_TEX, (float*)s->tex.gen_eye[3]);
     es3_functions.glUniform1iv(l->envMode, FFP_MAX_TEX, s->tex.env_mode);
     es3_functions.glUniform4fv(l->envColor, FFP_MAX_TEX, (float*)s->tex.env_color);
     es3_functions.glUniform1i(l->alphaTest, s->alpha_test);
@@ -1366,7 +1618,7 @@ static void ffp_upload_uniforms(ffp_context_t* c) {
      * half of the texture unit space. */
     for (i = 0; i < FFP_MAX_TEX; i++) {
         if (l->tex2D[i] >= 0) es3_functions.glUniform1i(l->tex2D[i], i);
-        if (l->texCube[i] >= 0) es3_functions.glUniform1i(l->texCube[i], FFP_MAX_TEX + i);
+        if (l->texCube[i] >= 0) es3_functions.glUniform1i(l->texCube[i], i);
     }
 }
 
@@ -1411,18 +1663,25 @@ static void ffp_ensure_idx(ffp_context_t* c, int n) {
 /* Issue a draw, converting quads/polygons to triangles when required. */
 static int ffp_type_size(GLenum type) {
     switch (type) {
+        case GL_BYTE:
         case GL_UNSIGNED_BYTE: return 1;
-        case GL_UNSIGNED_SHORT: return 2;
-        case GL_UNSIGNED_INT: return 4;
+        case GL_SHORT:
+        case GL_UNSIGNED_SHORT:
+        case GL_HALF_FLOAT: return 2;
+        case GL_INT:
+        case GL_UNSIGNED_INT:
+        case GL_FLOAT: return 4;
+        case GL_DOUBLE: return 8;
         default: return 0;
     }
 }
 
-static void ffp_issue(GLenum mode, GLsizei count, bool indexed, GLenum itype, const void* iptr, GLint first) {
+static void ffp_issue(GLenum mode, GLsizei count, bool indexed, GLenum itype, const void* iptr, GLint first, GLint basevertex) {
     ffp_context_t* c = FFP;
     bool mapped = false;
+    bool native = ffp_mode_native(mode);
     if (!c) return;
-    if (ffp_mode_native(mode)) {
+    if (native && basevertex == 0) {
         ffp_probe_arm(ffp_entry);
         ffp_probe_sample();
         if (indexed) es3_functions.glDrawElements(mode, count, itype, iptr);
@@ -1432,8 +1691,9 @@ static void ffp_issue(GLenum mode, GLsizei count, bool indexed, GLenum itype, co
         ffp_probe_report();
         return;
     }
-    if (count < 3) { ffp_trace_note("mode=0x%04x count=%d DROPPED count<3", mode, count); return; }
-    ffp_ensure_idx(c, count * 3 + 6);
+    if (count <= 0) return;
+    if (!native && count < 3) { ffp_trace_note("mode=0x%04x count=%d DROPPED count<3", mode, count); return; }
+    ffp_ensure_idx(c, native ? count : count * 3 + 6);
     if (!c->idx_scratch) return;
     /* If indices live in a buffer object, map them so we can read them on host. */
     if (indexed) {
@@ -1455,8 +1715,12 @@ static void ffp_issue(GLenum mode, GLsizei count, bool indexed, GLenum itype, co
         int n = 0;
         int i;
         GLint prevIbo = 0;
-#define SRC(k) (indexed ? ffp_read_index(itype, iptr, (k)) : (GLuint)(first + (k)))
-        if (mode == GL_QUADS) {
+        GLenum draw_mode = GL_TRIANGLES;
+#define SRC(k) (indexed ? (GLuint)((GLint)ffp_read_index(itype, iptr, (k)) + basevertex) : (GLuint)(first + (k)))
+        if (native) {
+            for (i = 0; i < count; i++) out[n++] = SRC(i);
+            draw_mode = mode;
+        } else if (mode == GL_QUADS) {
             for (i = 0; i + 3 < count; i += 4) {
                 GLuint a = SRC(i), b = SRC(i + 1), cix = SRC(i + 2), d = SRC(i + 3);
                 out[n++] = a; out[n++] = b; out[n++] = cix;
@@ -1487,7 +1751,7 @@ static void ffp_issue(GLenum mode, GLsizei count, bool indexed, GLenum itype, co
         ffp_trace_err("ibo_bufferdata");
         ffp_probe_arm(ffp_entry);
         ffp_probe_sample();
-        es3_functions.glDrawElements(GL_TRIANGLES, n, GL_UNSIGNED_INT, 0);
+        es3_functions.glDrawElements(draw_mode, n, GL_UNSIGNED_INT, 0);
         ffp_trace_current_program(c->program);
         ffp_trace_err("draw-elements");
         ffp_probe_report();
@@ -1673,7 +1937,7 @@ static void ffp_imm_flush(ffp_context_t* c) {
     ffp_begin_draw(c);
     if (c->program != 0) {
         ffp_imm_bind(c);
-        ffp_issue(c->state.begin_mode, c->imm_count, false, 0, NULL, 0);
+        ffp_issue(c->state.begin_mode, c->imm_count, false, 0, NULL, 0, 0);
         ffp_apply_arrays(c);
     }
     c->imm_count = 0;
@@ -1715,6 +1979,11 @@ bool ffp_handle_enable(GLenum cap, GLboolean enable) {
     ffp_state_t* s;
     if (!ffp_is_ff_cap(cap)) return false;
     if (!c) return true; /* swallow FF caps when no context: nothing to forward */
+    if (c->recording) {
+        float f[1] = { (float)enable };
+        ffp_record(c, 1, (int)cap, 0, 0, f, 1);
+        return true;
+    }
     s = &c->state;
     if (cap == GL_LIGHTING || cap == GL_COLOR_MATERIAL || cap == GL_FOG ||
         cap == GL_ALPHA_TEST || cap == GL_NORMALIZE || cap == GL_RESCALE_NORMAL ||
@@ -1753,7 +2022,7 @@ bool ffp_handle_enable(GLenum cap, GLboolean enable) {
             case GL_TEXTURE_GEN_Q: {
                 int u = s->active_texture - GL_TEXTURE0;
                 int comp = (cap == GL_TEXTURE_GEN_S) ? 0 : (cap == GL_TEXTURE_GEN_T) ? 1 : (cap == GL_TEXTURE_GEN_R) ? 2 : 3;
-                if (u >= 0 && u < FFP_MAX_TEX) s->tex.gen_mode[comp][u] = enable ? 1 : 0;
+                if (u >= 0 && u < FFP_MAX_TEX) s->tex.gen_enabled[comp][u] = enable ? 1 : 0;
                 break;
             }
             case GL_LINE_SMOOTH: s->line_smooth = enable; break;
@@ -1761,10 +2030,6 @@ bool ffp_handle_enable(GLenum cap, GLboolean enable) {
             case GL_POLYGON_STIPPLE: s->polygon_stipple = enable; break;
             default: break;
         }
-    }
-    if (c->recording) {
-        float f[1] = { (float)enable };
-        ffp_record(c, 1, (int)cap, 0, 0, f, 1);
     }
     return true;
 }
@@ -1809,6 +2074,9 @@ bool ffp_handle_getintegerv(GLenum pname, GLint* data) {
         case GL_ALPHA_TEST_FUNC: *data = s->alpha_func; return true;
         case GL_ALPHA_TEST_REF: *data = (GLint)(s->alpha_ref * 2147483647.0f); return true;
         case GL_FOG_MODE: *data = s->fog_mode; return true;
+        case GL_FOG_COORD_SRC: *data = s->fog_coord_src; return true;
+        case GL_COLOR_MATERIAL_FACE: *data = s->color_material_face; return true;
+        case GL_COLOR_MATERIAL_PARAMETER: *data = s->color_material_mode; return true;
         case GL_ACTIVE_TEXTURE: *data = s->active_texture; return true;
         case GL_CLIENT_ACTIVE_TEXTURE: *data = s->client_active_texture; return true;
         case GL_TEXTURE_BINDING_2D:
@@ -1849,6 +2117,8 @@ bool ffp_handle_getfloatv(GLenum pname, GLfloat* data) {
             return true;
         }
         case GL_LIGHT_MODEL_AMBIENT: memcpy(data, s->light.model_ambient, sizeof(float) * 4); return true;
+        case GL_LIGHT_MODEL_TWO_SIDE: *data = (GLfloat)s->light.two_side; return true;
+        case GL_LIGHT_MODEL_LOCAL_VIEWER: *data = (GLfloat)s->light.local_viewer; return true;
         case GL_FOG_COLOR: memcpy(data, s->fog_color, sizeof(float) * 4); return true;
         case GL_FOG_START: *data = s->fog_start; return true;
         case GL_FOG_END: *data = s->fog_end; return true;
@@ -1896,15 +2166,18 @@ static int ffp_query_count(GLenum pname) {
         case GL_VIEWPORT:
         case GL_SCISSOR_BOX:
         case GL_COLOR_CLEAR_VALUE:
-        case GL_DEPTH_RANGE:
             return 4;
         case GL_CURRENT_NORMAL:
-        case GL_LINE_WIDTH_RANGE:
             return 3;
+        case GL_DEPTH_RANGE:
+        case GL_LINE_WIDTH_RANGE:
+        case GL_ALIASED_LINE_WIDTH_RANGE:
+        case GL_POINT_SIZE_RANGE:
+        case GL_MAX_VIEWPORT_DIMS:
+            return 2;
         case GL_MODELVIEW_MATRIX:
         case GL_PROJECTION_MATRIX:
         case GL_TEXTURE_MATRIX:
-        case GL_MODELVIEW_STACK_DEPTH:
             return 16;
         default:
             return 1;
@@ -1931,11 +2204,18 @@ void glGetDoublev(GLenum pname, GLdouble* data) {
 void glGetBooleanv(GLenum pname, GLboolean* data) {
     int n, i;
     GLint tmp[16];
+    GLfloat tmpf[16];
     if (!current_context) return;
     if (ffp_handle_getintegerv(pname, tmp)) {
         n = ffp_query_count(pname);
         if (n > 16) n = 16;
         for (i = 0; i < n; i++) data[i] = tmp[i] ? GL_TRUE : GL_FALSE;
+        return;
+    }
+    if (ffp_handle_getfloatv(pname, tmpf)) {
+        n = ffp_query_count(pname);
+        if (n > 16) n = 16;
+        for (i = 0; i < n; i++) data[i] = tmpf[i] != 0.0f ? GL_TRUE : GL_FALSE;
         return;
     }
     es3_functions.glGetBooleanv(pname, data);
@@ -2078,8 +2358,12 @@ void glOrtho(GLdouble l, GLdouble r, GLdouble b, GLdouble t, GLdouble n, GLdoubl
     ffp_context_t* c = FFP;
     float m[16];
     if (!c) return;
+    if (c->recording) {
+        float p[6] = { (float)l, (float)r, (float)b, (float)t, (float)n, (float)f };
+        ffp_record(c, 16, 0, 0, 0, p, 6);
+        return;
+    }
     mat4_ortho(m, l, r, b, t, n, f);
-    if (c->recording) { ffp_record(c, 16, 0, 0, 0, m, 16); return; }
     mat4_apply(ffp_current_matrix(c), m);
 }
 
@@ -2087,8 +2371,12 @@ void glFrustum(GLdouble l, GLdouble r, GLdouble b, GLdouble t, GLdouble n, GLdou
     ffp_context_t* c = FFP;
     float m[16];
     if (!c) return;
+    if (c->recording) {
+        float p[6] = { (float)l, (float)r, (float)b, (float)t, (float)n, (float)f };
+        ffp_record(c, 17, 0, 0, 0, p, 6);
+        return;
+    }
     mat4_frustum(m, l, r, b, t, n, f);
-    if (c->recording) { ffp_record(c, 17, 0, 0, 0, m, 16); return; }
     mat4_apply(ffp_current_matrix(c), m);
 }
 
@@ -2355,6 +2643,8 @@ void glVertex4sv(const GLshort* v) { glVertex4s(v[0], v[1], v[2], v[3]); }
 void glClientActiveTexture(GLenum texture) {
     ffp_context_t* c = ffp_ensure();
     if (!c) return;
+    FFP_MARK(c);
+    if (c->recording) { ffp_record(c, 71, (int)texture, 0, 0, NULL, 0); return; }
     c->state.client_active_texture = texture;
 }
 
@@ -2433,7 +2723,7 @@ static void ffp_set_client_array_enabled(int which, bool enabled) {
 void glEnableClientState(GLenum array) {
     ffp_context_t* c = ffp_ensure();
     if (!c) return;
-    if (c->recording) { ffp_record(c, 2, (int)array, 1, 0, NULL, 0); }
+    if (c->recording) { ffp_record(c, 2, (int)array, 1, 0, NULL, 0); return; }
     switch (array) {
         case GL_VERTEX_ARRAY: ffp_set_client_array_enabled(0, true); break;
         case GL_NORMAL_ARRAY: ffp_set_client_array_enabled(1, true); break;
@@ -2448,7 +2738,7 @@ void glEnableClientState(GLenum array) {
 void glDisableClientState(GLenum array) {
     ffp_context_t* c = FFP;
     if (!c) return;
-    if (c->recording) { ffp_record(c, 2, (int)array, 0, 0, NULL, 0); }
+    if (c->recording) { ffp_record(c, 2, (int)array, 0, 0, NULL, 0); return; }
     switch (array) {
         case GL_VERTEX_ARRAY: ffp_set_client_array_enabled(0, false); break;
         case GL_NORMAL_ARRAY: ffp_set_client_array_enabled(1, false); break;
@@ -2514,7 +2804,7 @@ void glDrawArrays(GLenum mode, GLint first, GLsizei count) {
     }
     ffp_begin_draw(c);
     if (c->program != 0) {
-        ffp_issue(mode, count, false, 0, NULL, first);
+        ffp_issue(mode, count, false, 0, NULL, first, 0);
     }
     ffp_end_draw();
 }
@@ -2527,7 +2817,7 @@ void glDrawElements(GLenum mode, GLsizei count, GLenum type, const GLvoid* indic
     ffp_entry_count = count;
     if (!c || !c->ff_in_use) { es3_functions.glDrawElements(mode, count, type, indices); return; }
     ffp_begin_draw(c);
-    if (c->program != 0) ffp_issue(mode, count, true, type, indices, 0);
+    if (c->program != 0) ffp_issue(mode, count, true, type, indices, 0, 0);
     ffp_end_draw();
 }
 
@@ -2539,8 +2829,26 @@ void glDrawRangeElements(GLenum mode, GLuint start, GLuint end, GLsizei count, G
     ffp_entry_count = count;
     if (!c || !c->ff_in_use) { es3_functions.glDrawRangeElements(mode, start, end, count, type, indices); return; }
     ffp_begin_draw(c);
-    if (c->program != 0) ffp_issue(mode, count, true, type, indices, 0);
+    if (c->program != 0) ffp_issue(mode, count, true, type, indices, 0, 0);
     ffp_end_draw();
+}
+
+bool ffp_draw_active(void) {
+    ffp_context_t* c = FFP;
+    return c != NULL && c->ff_in_use;
+}
+
+bool ffp_handle_draw_elements_base_vertex(GLenum mode, GLsizei count, GLenum type, const void* indices, GLint basevertex) {
+    ffp_context_t* c = FFP;
+    ffp_draw_count++;
+    ffp_entry = "basevertex";
+    ffp_entry_mode = mode;
+    ffp_entry_count = count;
+    if (!c || !c->ff_in_use) return false;
+    ffp_begin_draw(c);
+    if (c->program != 0) ffp_issue(mode, count, true, type, indices, 0, basevertex);
+    ffp_end_draw();
+    return true;
 }
 
 static void ffp_fetch(GLenum type, const void* base, GLsizei stride, GLint index, int comps, float* out, bool normalized) {
@@ -2564,7 +2872,10 @@ static void ffp_fetch(GLenum type, const void* base, GLsizei stride, GLint index
         }
         case GL_BYTE: {
             p = (const unsigned char*)base + (tight ? (size_t)index * comps : (size_t)index * stride);
-            for (c = 0; c < comps; c++) out[c] = normalized ? ((const GLbyte*)p)[c] / 127.0f : (float)((const GLbyte*)p)[c];
+            for (c = 0; c < comps; c++) {
+                float v = (float)((const GLbyte*)p)[c];
+                out[c] = normalized ? (v < 0 ? v / 128.0f : v / 127.0f) : v;
+            }
             break;
         }
         case GL_UNSIGNED_BYTE: {
@@ -2574,7 +2885,10 @@ static void ffp_fetch(GLenum type, const void* base, GLsizei stride, GLint index
         }
         case GL_SHORT: {
             p = (const unsigned char*)base + (tight ? (size_t)index * comps * 2 : (size_t)index * stride);
-            for (c = 0; c < comps; c++) out[c] = normalized ? ((const GLshort*)p)[c] / 32767.0f : (float)((const GLshort*)p)[c];
+            for (c = 0; c < comps; c++) {
+                float v = (float)((const GLshort*)p)[c];
+                out[c] = normalized ? (v < 0 ? v / 32768.0f : v / 32767.0f) : v;
+            }
             break;
         }
         case GL_UNSIGNED_SHORT: {
@@ -2584,7 +2898,10 @@ static void ffp_fetch(GLenum type, const void* base, GLsizei stride, GLint index
         }
         case GL_INT: {
             p = (const unsigned char*)base + (tight ? (size_t)index * comps * 4 : (size_t)index * stride);
-            for (c = 0; c < comps; c++) out[c] = normalized ? ((const GLint*)p)[c] / 2147483647.0f : (float)((const GLint*)p)[c];
+            for (c = 0; c < comps; c++) {
+                double v = (double)((const GLint*)p)[c];
+                out[c] = normalized ? (float)(v < 0 ? v / 2147483648.0 : v / 2147483647.0) : (float)v;
+            }
             break;
         }
         case GL_UNSIGNED_INT: {
@@ -2593,6 +2910,37 @@ static void ffp_fetch(GLenum type, const void* base, GLsizei stride, GLint index
             break;
         }
         default: break;
+    }
+}
+
+static bool ffp_fetch_pointer(const ffp_pointer_t* a, GLsizei index, int comps, float* out, bool normalized) {
+    if (!a->enabled || !a->set) return false;
+    if (a->buffer == 0) {
+        ffp_fetch(a->type, a->ptr, a->stride, index, comps, out, normalized);
+        return true;
+    }
+    {
+        GLint prev = current_context ? (GLint)current_context->bound_buffers[0] : 0;
+        GLint size = 0;
+        bool ok = false;
+        int elem_size = ffp_type_size(a->type) * comps;
+        const unsigned char* map;
+        es3_functions.glBindBuffer(GL_ARRAY_BUFFER, a->buffer);
+        es3_functions.glGetBufferParameteriv(GL_ARRAY_BUFFER, GL_BUFFER_SIZE, &size);
+        if (size > 0 && elem_size > 0) {
+            map = es3_functions.glMapBufferRange(GL_ARRAY_BUFFER, 0, size, GL_MAP_READ_BIT);
+            if (map) {
+                size_t stride = a->stride ? (size_t)a->stride : (size_t)elem_size;
+                size_t off = (uintptr_t)a->ptr + (size_t)index * stride;
+                if (off + (size_t)elem_size <= (size_t)size) {
+                    ffp_fetch(a->type, map + off, a->stride, 0, comps, out, normalized);
+                    ok = true;
+                }
+                es3_functions.glUnmapBuffer(GL_ARRAY_BUFFER);
+            }
+        }
+        if ((GLuint)prev != a->buffer) es3_functions.glBindBuffer(GL_ARRAY_BUFFER, (GLuint)prev);
+        return ok;
     }
 }
 
@@ -2605,33 +2953,25 @@ void glArrayElement(GLint i) {
     if (!c) return;
     FFP_MARK(c);
     s = &c->state;
-    /* Arrays backed by a buffer object hold a byte offset, not a host
-     * address, so they cannot be dereferenced here. */
-    if (s->vertex_array.enabled && s->vertex_array.set && !s->vertex_array.buffer) {
-        ffp_fetch(s->vertex_array.type, s->vertex_array.ptr, s->vertex_array.stride, i, s->vertex_array.size, p, false);
+    if (ffp_fetch_pointer(&s->vertex_array, i, s->vertex_array.size, p, false)) {
         if (s->vertex_array.size < 3) p[2] = 0.0f;
         if (s->vertex_array.size < 4) p[3] = 1.0f;
     }
-    if (s->normal_array.enabled && s->normal_array.set && !s->normal_array.buffer) {
-        ffp_fetch(s->normal_array.type, s->normal_array.ptr, s->normal_array.stride, i, 3, tmp, true);
+    if (ffp_fetch_pointer(&s->normal_array, i, 3, tmp, true)) {
         s->current_normal[0] = tmp[0]; s->current_normal[1] = tmp[1]; s->current_normal[2] = tmp[2];
     }
-    if (s->color_array.enabled && s->color_array.set && !s->color_array.buffer) {
-        ffp_fetch(s->color_array.type, s->color_array.ptr, s->color_array.stride, i, s->color_array.size, tmp, true);
+    if (ffp_fetch_pointer(&s->color_array, i, s->color_array.size, tmp, true)) {
         if (s->color_array.size < 4) tmp[3] = 1.0f;
         s->current_color[0] = tmp[0]; s->current_color[1] = tmp[1]; s->current_color[2] = tmp[2]; s->current_color[3] = tmp[3];
     }
-    if (s->secondary_array.enabled && s->secondary_array.set && !s->secondary_array.buffer) {
-        ffp_fetch(s->secondary_array.type, s->secondary_array.ptr, s->secondary_array.stride, i, 3, tmp, true);
+    if (ffp_fetch_pointer(&s->secondary_array, i, 3, tmp, true)) {
         s->current_secondary[0] = tmp[0]; s->current_secondary[1] = tmp[1]; s->current_secondary[2] = tmp[2];
     }
-    if (s->fog_array.enabled && s->fog_array.set && !s->fog_array.buffer) {
-        ffp_fetch(s->fog_array.type, s->fog_array.ptr, s->fog_array.stride, i, 1, tmp, false);
+    if (ffp_fetch_pointer(&s->fog_array, i, 1, tmp, false)) {
         s->current_fogcoord = tmp[0];
     }
     for (u = 0; u < FFP_MAX_TEX; u++) {
-        if (s->texcoord_array[u].enabled && s->texcoord_array[u].set && !s->texcoord_array[u].buffer) {
-            ffp_fetch(s->texcoord_array[u].type, s->texcoord_array[u].ptr, s->texcoord_array[u].stride, i, s->texcoord_array[u].size, tmp, false);
+        if (ffp_fetch_pointer(&s->texcoord_array[u], i, s->texcoord_array[u].size, tmp, false)) {
             if (s->texcoord_array[u].size < 4) tmp[3] = 1.0f;
             s->current_texcoord[u][0] = tmp[0]; s->current_texcoord[u][1] = tmp[1];
             s->current_texcoord[u][2] = tmp[2]; s->current_texcoord[u][3] = tmp[3];
@@ -2659,6 +2999,20 @@ static void ffp_transform_dir(ffp_context_t* c, const float* in, float* out) {
     out[2] = m[2] * in[0] + m[6] * in[1] + m[10] * in[2];
 }
 
+static int ffp_light_param_count(GLenum pname) {
+    switch (pname) {
+        case GL_POSITION:
+        case GL_AMBIENT:
+        case GL_DIFFUSE:
+        case GL_SPECULAR:
+            return 4;
+        case GL_SPOT_DIRECTION:
+            return 3;
+        default:
+            return 1;
+    }
+}
+
 static void ffp_light_common(GLenum light, GLenum pname, const float* params) {
     ffp_context_t* c = FFP;
     int i;
@@ -2666,7 +3020,7 @@ static void ffp_light_common(GLenum light, GLenum pname, const float* params) {
     FFP_MARK(c);
     i = (int)light - GL_LIGHT0;
     if (i < 0 || i >= FFP_MAX_LIGHTS) return;
-    if (c->recording) { ffp_record(c, 60, (int)light, (int)pname, 0, params, 4); return; }
+    if (c->recording) { ffp_record(c, 60, (int)light, (int)pname, 0, params, ffp_light_param_count(pname)); return; }
     switch (pname) {
         case GL_AMBIENT: memcpy(c->state.light.ambient[i], params, sizeof(float) * 4); break;
         case GL_DIFFUSE: memcpy(c->state.light.diffuse[i], params, sizeof(float) * 4); break;
@@ -2702,13 +3056,22 @@ void glLightf(GLenum light, GLenum pname, GLfloat param) {
 }
 void glLighti(GLenum light, GLenum pname, GLint param) { float p[4] = { (float)param, 0, 0, 1 }; ffp_light_common(light, pname, p); }
 void glLightfv(GLenum light, GLenum pname, const GLfloat* params) { ffp_light_common(light, pname, params); }
-void glLightiv(GLenum light, GLenum pname, const GLint* params) { float p[4]; int n = (pname == GL_POSITION || pname == GL_AMBIENT || pname == GL_DIFFUSE || pname == GL_SPECULAR) ? 4 : 3; for (int i = 0; i < n; i++) p[i] = (float)params[i]; ffp_light_common(light, pname, p); }
+void glLightiv(GLenum light, GLenum pname, const GLint* params) {
+    float p[4] = { 0, 0, 0, 0 };
+    int n = ffp_light_param_count(pname);
+    for (int i = 0; i < n; i++) p[i] = (float)params[i];
+    ffp_light_common(light, pname, p);
+}
+
+static int ffp_light_model_param_count(GLenum pname) {
+    return (pname == GL_LIGHT_MODEL_AMBIENT) ? 4 : 1;
+}
 
 static void ffp_light_model_common(GLenum pname, const float* params) {
     ffp_context_t* c = FFP;
     if (!c) return;
     FFP_MARK(c);
-    if (c->recording) { ffp_record(c, 61, (int)pname, 0, 0, params, 4); return; }
+    if (c->recording) { ffp_record(c, 61, (int)pname, 0, 0, params, ffp_light_model_param_count(pname)); return; }
     switch (pname) {
         case GL_LIGHT_MODEL_AMBIENT: memcpy(c->state.light.model_ambient, params, sizeof(float) * 4); break;
         case GL_LIGHT_MODEL_LOCAL_VIEWER: c->state.light.local_viewer = params[0] != 0.0f; break;
@@ -2720,7 +3083,16 @@ static void ffp_light_model_common(GLenum pname, const float* params) {
 void glLightModelf(GLenum pname, GLfloat param) { float p[4] = { param, 0, 0, 0 }; ffp_light_model_common(pname, p); }
 void glLightModeli(GLenum pname, GLint param) { float p[4] = { (float)param, 0, 0, 0 }; ffp_light_model_common(pname, p); }
 void glLightModelfv(GLenum pname, const GLfloat* params) { ffp_light_model_common(pname, params); }
-void glLightModeliv(GLenum pname, const GLint* params) { float p[4]; for (int i = 0; i < 4; i++) p[i] = (float)params[i]; ffp_light_model_common(pname, p); }
+void glLightModeliv(GLenum pname, const GLint* params) {
+    float p[4] = { 0, 0, 0, 0 };
+    int n = ffp_light_model_param_count(pname);
+    for (int i = 0; i < n; i++) p[i] = (float)params[i];
+    ffp_light_model_common(pname, p);
+}
+
+static int ffp_material_param_count(GLenum pname) {
+    return (pname == GL_SHININESS) ? 1 : 4;
+}
 
 static void ffp_material_common(GLenum face, GLenum pname, const float* params) {
     ffp_context_t* c = FFP;
@@ -2730,7 +3102,7 @@ static void ffp_material_common(GLenum face, GLenum pname, const float* params) 
     mf = &c->state.material_front;
     mb = &c->state.material_back;
     FFP_MARK(c);
-    if (c->recording) { ffp_record(c, 62, (int)face, (int)pname, 0, params, 4); return; }
+    if (c->recording) { ffp_record(c, 62, (int)face, (int)pname, 0, params, ffp_material_param_count(pname)); return; }
     {
         int fronts = (face == GL_FRONT || face == GL_FRONT_AND_BACK);
         int backs = (face == GL_BACK || face == GL_FRONT_AND_BACK);
@@ -2766,7 +3138,12 @@ static void ffp_material_common(GLenum face, GLenum pname, const float* params) 
 void glMaterialf(GLenum face, GLenum pname, GLfloat param) { float p[4] = { param, 0, 0, 1 }; ffp_material_common(face, pname, p); }
 void glMateriali(GLenum face, GLenum pname, GLint param) { float p[4] = { (float)param, 0, 0, 1 }; ffp_material_common(face, pname, p); }
 void glMaterialfv(GLenum face, GLenum pname, const GLfloat* params) { ffp_material_common(face, pname, params); }
-void glMaterialiv(GLenum face, GLenum pname, const GLint* params) { float p[4]; for (int i = 0; i < 4; i++) p[i] = (float)params[i]; ffp_material_common(face, pname, p); }
+void glMaterialiv(GLenum face, GLenum pname, const GLint* params) {
+    float p[4] = { 0, 0, 0, 0 };
+    int n = ffp_material_param_count(pname);
+    for (int i = 0; i < n; i++) p[i] = (float)params[i];
+    ffp_material_common(face, pname, p);
+}
 
 void glColorMaterial(GLenum face, GLenum mode) {
     ffp_context_t* c = FFP;
@@ -2789,11 +3166,15 @@ void glShadeModel(GLenum mode) {
 /* Fog / alpha test                                                          */
 /* ------------------------------------------------------------------------- */
 
+static int ffp_fog_param_count(GLenum pname) {
+    return (pname == GL_FOG_COLOR) ? 4 : 1;
+}
+
 static void ffp_fog_common(GLenum pname, const float* params) {
     ffp_context_t* c = FFP;
     if (!c) return;
     FFP_MARK(c);
-    if (c->recording) { ffp_record(c, 68, (int)pname, 0, 0, params, 4); return; }
+    if (c->recording) { ffp_record(c, 68, (int)pname, 0, 0, params, ffp_fog_param_count(pname)); return; }
     switch (pname) {
         case GL_FOG_MODE: c->state.fog_mode = (int)params[0]; break;
         case GL_FOG_COLOR: memcpy(c->state.fog_color, params, sizeof(float) * 4); break;
@@ -2808,7 +3189,12 @@ static void ffp_fog_common(GLenum pname, const float* params) {
 void glFogf(GLenum pname, GLfloat param) { float p[4] = { param, 0, 0, 1 }; ffp_fog_common(pname, p); }
 void glFogi(GLenum pname, GLint param) { float p[4] = { (float)param, 0, 0, 1 }; ffp_fog_common(pname, p); }
 void glFogfv(GLenum pname, const GLfloat* params) { ffp_fog_common(pname, params); }
-void glFogiv(GLenum pname, const GLint* params) { float p[4]; for (int i = 0; i < 4; i++) p[i] = (float)params[i]; ffp_fog_common(pname, p); }
+void glFogiv(GLenum pname, const GLint* params) {
+    float p[4] = { 0, 0, 0, 0 };
+    int n = ffp_fog_param_count(pname);
+    for (int i = 0; i < n; i++) p[i] = (float)params[i];
+    ffp_fog_common(pname, p);
+}
 
 void glAlphaFunc(GLenum func, GLclampf ref) {
     ffp_context_t* c = FFP;
@@ -2829,12 +3215,16 @@ static int ffp_active_unit(ffp_context_t* c) {
     return u;
 }
 
+static int ffp_texenv_param_count(GLenum pname) {
+    return (pname == GL_TEXTURE_ENV_COLOR) ? 4 : 1;
+}
+
 static void ffp_texenv_common(GLenum target, GLenum pname, const float* params) {
     ffp_context_t* c = FFP;
     int u;
     if (!c) return;
     FFP_MARK(c);
-    if (c->recording) { ffp_record(c, 65, (int)target, (int)pname, 0, params, 4); return; }
+    if (c->recording) { ffp_record(c, 65, (int)target, (int)pname, 0, params, ffp_texenv_param_count(pname)); return; }
     u = ffp_active_unit(c);
     switch (pname) {
         case GL_TEXTURE_ENV_MODE: c->state.tex.env_mode[u] = (int)params[0]; break;
@@ -2845,7 +3235,12 @@ static void ffp_texenv_common(GLenum target, GLenum pname, const float* params) 
 void glTexEnvf(GLenum target, GLenum pname, GLfloat param) { float p[4] = { param, 0, 0, 0 }; ffp_texenv_common(target, pname, p); }
 void glTexEnvi(GLenum target, GLenum pname, GLint param) { float p[4] = { (float)param, 0, 0, 0 }; ffp_texenv_common(target, pname, p); }
 void glTexEnvfv(GLenum target, GLenum pname, const GLfloat* params) { ffp_texenv_common(target, pname, params); }
-void glTexEnviv(GLenum target, GLenum pname, const GLint* params) { float p[4]; for (int i = 0; i < 4; i++) p[i] = (float)params[i]; ffp_texenv_common(target, pname, p); }
+void glTexEnviv(GLenum target, GLenum pname, const GLint* params) {
+    float p[4] = { 0, 0, 0, 0 };
+    int n = ffp_texenv_param_count(pname);
+    for (int i = 0; i < n; i++) p[i] = (float)params[i];
+    ffp_texenv_common(target, pname, p);
+}
 
 static int ffp_texgen_mode_from_enum(GLenum mode) {
     switch (mode) {
@@ -2858,12 +3253,16 @@ static int ffp_texgen_mode_from_enum(GLenum mode) {
     }
 }
 
+static int ffp_texgen_param_count(GLenum pname) {
+    return (pname == GL_OBJECT_PLANE || pname == GL_EYE_PLANE) ? 4 : 1;
+}
+
 static void ffp_texgen_common(GLenum coord, GLenum pname, const float* params) {
     ffp_context_t* c = FFP;
     int u, comp;
     if (!c) return;
     FFP_MARK(c);
-    if (c->recording) { ffp_record(c, 66, (int)coord, (int)pname, 0, params, 4); return; }
+    if (c->recording) { ffp_record(c, 66, (int)coord, (int)pname, 0, params, ffp_texgen_param_count(pname)); return; }
     u = ffp_active_unit(c);
     if (coord == GL_S) comp = 0;
     else if (coord == GL_T) comp = 1;
@@ -2876,23 +3275,26 @@ static void ffp_texgen_common(GLenum coord, GLenum pname, const float* params) {
         memcpy(c->state.tex.gen_object[comp][u], params, sizeof(float) * 4);
     } else if (pname == GL_EYE_PLANE) {
         float tmp[4];
-        /* Eye plane is transformed by the inverse of the modelview at set time.
-         * Approximation: transform by transpose of modelview (works for rigid
-         * transforms) to keep the implementation simple. */
-        const float* m = c->state.modelview;
-        tmp[0] = m[0] * params[0] + m[1] * params[1] + m[2] * params[2];
-        tmp[1] = m[4] * params[0] + m[5] * params[1] + m[6] * params[2];
-        tmp[2] = m[8] * params[0] + m[9] * params[1] + m[10] * params[2];
-        tmp[3] = params[3];
+        mat4_transform_plane_eye(c->state.modelview, params, tmp);
         memcpy(c->state.tex.gen_eye[comp][u], tmp, sizeof(float) * 4);
     }
 }
 void glTexGenf(GLenum coord, GLenum pname, GLfloat param) { float p[4] = { param, 0, 0, 0 }; ffp_texgen_common(coord, pname, p); }
 void glTexGeni(GLenum coord, GLenum pname, GLint param) { float p[4] = { (float)param, 0, 0, 0 }; ffp_texgen_common(coord, pname, p); }
 void glTexGenfv(GLenum coord, GLenum pname, const GLfloat* params) { ffp_texgen_common(coord, pname, params); }
-void glTexGeniv(GLenum coord, GLenum pname, const GLint* params) { float p[4]; for (int i = 0; i < 4; i++) p[i] = (float)params[i]; ffp_texgen_common(coord, pname, p); }
+void glTexGeniv(GLenum coord, GLenum pname, const GLint* params) {
+    float p[4] = { 0, 0, 0, 0 };
+    int n = ffp_texgen_param_count(pname);
+    for (int i = 0; i < n; i++) p[i] = (float)params[i];
+    ffp_texgen_common(coord, pname, p);
+}
 void glTexGend(GLenum coord, GLenum pname, GLdouble param) { glTexGenf(coord, pname, (float)param); }
-void glTexGendv(GLenum coord, GLenum pname, const GLdouble* params) { float p[4]; for (int i = 0; i < 4; i++) p[i] = (float)params[i]; ffp_texgen_common(coord, pname, p); }
+void glTexGendv(GLenum coord, GLenum pname, const GLdouble* params) {
+    float p[4] = { 0, 0, 0, 0 };
+    int n = ffp_texgen_param_count(pname);
+    for (int i = 0; i < n; i++) p[i] = (float)params[i];
+    ffp_texgen_common(coord, pname, p);
+}
 
 void glGetTexEnviv(GLenum target, GLenum pname, GLint* params) {
     ffp_context_t* c = FFP;
@@ -2932,13 +3334,8 @@ void glClipPlane(GLenum plane, const GLdouble* equation) {
     obj[0] = (float)equation[0]; obj[1] = (float)equation[1];
     obj[2] = (float)equation[2]; obj[3] = (float)equation[3];
     memcpy(c->state.clip_plane_object[p], obj, sizeof(float) * 4);
-    /* Store plane in eye space: plane_eye = plane_obj * inverse(M). For a rigid
-     * transform the transpose of the upper 3x3 is the inverse. */
     m = c->state.modelview;
-    eye[0] = m[0] * obj[0] + m[1] * obj[1] + m[2] * obj[2];
-    eye[1] = m[4] * obj[0] + m[5] * obj[1] + m[6] * obj[2];
-    eye[2] = m[8] * obj[0] + m[9] * obj[1] + m[10] * obj[2];
-    eye[3] = obj[3] + (m[12] * obj[0] + m[13] * obj[1] + m[14] * obj[2]);
+    mat4_transform_plane_eye(m, obj, eye);
     memcpy(c->state.clip_plane[p], eye, sizeof(float) * 4);
 }
 
@@ -2948,7 +3345,7 @@ void glGetClipPlane(GLenum plane, GLdouble* equation) {
     if (!c) return;
     p = (int)plane - GL_CLIP_PLANE0;
     if (p < 0 || p >= FFP_MAX_CLIP) return;
-    for (int i = 0; i < 4; i++) equation[i] = (GLdouble)c->state.clip_plane_object[p][i];
+    for (int i = 0; i < 4; i++) equation[i] = (GLdouble)c->state.clip_plane[p][i];
 }
 
 /* ------------------------------------------------------------------------- */
@@ -2957,7 +3354,10 @@ void glGetClipPlane(GLenum plane, GLdouble* equation) {
 
 void glActiveTexture(GLenum texture) {
     ffp_context_t* c = FFP;
-    if (c) c->state.active_texture = texture;
+    if (c) {
+        if (c->recording) { ffp_record(c, 70, (int)texture, 0, 0, NULL, 0); return; }
+        c->state.active_texture = texture;
+    }
     es3_functions.glActiveTexture(texture);
 }
 
@@ -2992,10 +3392,30 @@ static void ffp_pop_state(ffp_context_t* c, bool client) {
     c->state = stack[*top];
 }
 
-void glPushAttrib(GLbitfield mask) { ffp_context_t* c = FFP; if (c) ffp_push_state(c, false); (void)mask; }
-void glPopAttrib(void) { ffp_context_t* c = FFP; if (c) ffp_pop_state(c, false); }
-void glPushClientAttrib(GLbitfield mask) { ffp_context_t* c = FFP; if (c) ffp_push_state(c, true); (void)mask; }
-void glPopClientAttrib(void) { ffp_context_t* c = FFP; if (c) ffp_pop_state(c, true); }
+void glPushAttrib(GLbitfield mask) {
+    ffp_context_t* c = FFP;
+    if (!c) return;
+    if (c->recording) { ffp_record(c, 72, (int)mask, 0, 0, NULL, 0); return; }
+    ffp_push_state(c, false);
+}
+void glPopAttrib(void) {
+    ffp_context_t* c = FFP;
+    if (!c) return;
+    if (c->recording) { ffp_record(c, 73, 0, 0, 0, NULL, 0); return; }
+    ffp_pop_state(c, false);
+}
+void glPushClientAttrib(GLbitfield mask) {
+    ffp_context_t* c = FFP;
+    if (!c) return;
+    if (c->recording) { ffp_record(c, 74, (int)mask, 0, 0, NULL, 0); return; }
+    ffp_push_state(c, true);
+}
+void glPopClientAttrib(void) {
+    ffp_context_t* c = FFP;
+    if (!c) return;
+    if (c->recording) { ffp_record(c, 75, 0, 0, 0, NULL, 0); return; }
+    ffp_pop_state(c, true);
+}
 
 /* ------------------------------------------------------------------------- */
 /* Display lists                                                             */
@@ -3042,10 +3462,12 @@ void glNewList(GLuint list, GLenum mode) {
         c->dlists = nd;
         c->dlists_capacity = newcap;
     }
-    if (mode == GL_COMPILE) { free(c->dlists[id].cmds); memset(&c->dlists[id], 0, sizeof(ffp_dlist_t)); }
+    free(c->dlists[id].cmds);
+    memset(&c->dlists[id], 0, sizeof(ffp_dlist_t));
     c->dlists[id].used = true;
     c->dlists[id].count = 0;
     c->recording = true;
+    c->record_execute = (mode == GL_COMPILE_AND_EXECUTE);
     c->record_list = id;
 }
 
@@ -3053,59 +3475,76 @@ void glEndList(void) {
     ffp_context_t* c = FFP;
     if (!c) return;
     c->recording = false;
+    c->record_execute = false;
     c->record_list = -1;
+}
+
+static void ffp_exec_cmd(ffp_context_t* c, const ffp_cmd_t* cmd) {
+    switch (cmd->op) {
+        case 1: ffp_handle_enable((GLenum)cmd->i0, (GLboolean)cmd->f[0]); break;
+        case 2: if (cmd->i1) glEnableClientState((GLenum)cmd->i0); else glDisableClientState((GLenum)cmd->i0); break;
+        case 10: glMatrixMode((GLenum)cmd->i0); break;
+        case 11: glLoadIdentity(); break;
+        case 12: glLoadMatrixf(cmd->f); break;
+        case 13: glMultMatrixf(cmd->f); break;
+        case 14: glPushMatrix(); break;
+        case 15: glPopMatrix(); break;
+        case 16: glOrtho(cmd->f[0], cmd->f[1], cmd->f[2], cmd->f[3], cmd->f[4], cmd->f[5]); break;
+        case 17: glFrustum(cmd->f[0], cmd->f[1], cmd->f[2], cmd->f[3], cmd->f[4], cmd->f[5]); break;
+        case 18: glTranslatef(cmd->f[0], cmd->f[1], cmd->f[2]); break;
+        case 19: glScalef(cmd->f[0], cmd->f[1], cmd->f[2]); break;
+        case 20: glRotatef(cmd->f[0], cmd->f[1], cmd->f[2], cmd->f[3]); break;
+        case 30: glBegin((GLenum)cmd->i0); break;
+        case 31: glEnd(); break;
+        case 40: ffp_vertex4(cmd->f[0], cmd->f[1], cmd->f[2], cmd->f[3]); break;
+        case 50: ffp_set_color4(cmd->f[0], cmd->f[1], cmd->f[2], cmd->f[3]); break;
+        case 51: ffp_set_normal3(cmd->f[0], cmd->f[1], cmd->f[2]); break;
+        case 52: ffp_set_texcoord(cmd->i0, cmd->f[0], cmd->f[1], cmd->f[2], cmd->f[3]); break;
+        case 53: glSecondaryColor3f(cmd->f[0], cmd->f[1], cmd->f[2]); break;
+        case 54: glFogCoordf(cmd->f[0]); break;
+        case 60: ffp_light_common((GLenum)cmd->i0, (GLenum)cmd->i1, cmd->f); break;
+        case 61: ffp_light_model_common((GLenum)cmd->i0, cmd->f); break;
+        case 62: ffp_material_common((GLenum)cmd->i0, (GLenum)cmd->i1, cmd->f); break;
+        case 63: glColorMaterial((GLenum)cmd->i0, (GLenum)cmd->i1); break;
+        case 64: glShadeModel((GLenum)cmd->i0); break;
+        case 65: ffp_texenv_common((GLenum)cmd->i0, (GLenum)cmd->i1, cmd->f); break;
+        case 66: ffp_texgen_common((GLenum)cmd->i0, (GLenum)cmd->i1, cmd->f); break;
+        case 67: glAlphaFunc((GLenum)cmd->i0, cmd->f[0]); break;
+        case 68: ffp_fog_common((GLenum)cmd->i0, cmd->f); break;
+        case 69: { GLdouble eq[4]; eq[0] = cmd->f[0]; eq[1] = cmd->f[1]; eq[2] = cmd->f[2]; eq[3] = cmd->f[3]; glClipPlane((GLenum)cmd->i0, eq); break; }
+        case 70: glActiveTexture((GLenum)cmd->i0); break;
+        case 71: glClientActiveTexture((GLenum)cmd->i0); break;
+        case 72: ffp_push_state(c, false); break;
+        case 73: ffp_pop_state(c, false); break;
+        case 74: ffp_push_state(c, true); break;
+        case 75: ffp_pop_state(c, true); break;
+        case 76: c->list_base = (GLuint)cmd->i0; break;
+        case 80: glCallList((GLuint)cmd->i0); break;
+        case 81: glPushMatrix(); break;
+        case 82: glPopMatrix(); break;
+        default: break;
+    }
+    (void)c;
 }
 
 static void ffp_replay(ffp_context_t* c, int list) {
     ffp_dlist_t* dl;
     int i;
     bool saved = c->recording;
+    bool saved_exec = c->record_execute;
+    int saved_list = c->record_list;
     if (list < 0 || list >= c->dlists_capacity) return;
     dl = &c->dlists[list];
+    if (!dl->used) return;
     c->recording = false;
+    c->record_execute = false;
+    c->record_list = -1;
     for (i = 0; i < dl->count; i++) {
-        ffp_cmd_t* cmd = &dl->cmds[i];
-        switch (cmd->op) {
-            case 1: ffp_handle_enable((GLenum)cmd->i0, (GLboolean)cmd->f[0]); break;
-            case 2: if (cmd->i1) glEnableClientState((GLenum)cmd->i0); else glDisableClientState((GLenum)cmd->i0); break;
-            case 10: glMatrixMode((GLenum)cmd->i0); break;
-            case 11: glLoadIdentity(); break;
-            case 12: glLoadMatrixf(cmd->f); break;
-            case 13: glMultMatrixf(cmd->f); break;
-            case 14: glPushMatrix(); break;
-            case 15: glPopMatrix(); break;
-            case 16: glOrtho(cmd->f[0], cmd->f[1], cmd->f[2], cmd->f[3], cmd->f[4], cmd->f[5]); break;
-            case 17: glFrustum(cmd->f[0], cmd->f[1], cmd->f[2], cmd->f[3], cmd->f[4], cmd->f[5]); break;
-            case 18: glTranslatef(cmd->f[0], cmd->f[1], cmd->f[2]); break;
-            case 19: glScalef(cmd->f[0], cmd->f[1], cmd->f[2]); break;
-            case 20: glRotatef(cmd->f[0], cmd->f[1], cmd->f[2], cmd->f[3]); break;
-            case 30: glBegin((GLenum)cmd->i0); break;
-            case 31: glEnd(); break;
-            case 40: ffp_vertex4(cmd->f[0], cmd->f[1], cmd->f[2], cmd->f[3]); break;
-            case 50: ffp_set_color4(cmd->f[0], cmd->f[1], cmd->f[2], cmd->f[3]); break;
-            case 51: ffp_set_normal3(cmd->f[0], cmd->f[1], cmd->f[2]); break;
-            case 52: ffp_set_texcoord(cmd->i0, cmd->f[0], cmd->f[1], cmd->f[2], cmd->f[3]); break;
-            case 53: glSecondaryColor3f(cmd->f[0], cmd->f[1], cmd->f[2]); break;
-            case 54: glFogCoordf(cmd->f[0]); break;
-            case 60: ffp_light_common((GLenum)cmd->i0, (GLenum)cmd->i1, cmd->f); break;
-            case 61: ffp_light_model_common((GLenum)cmd->i0, cmd->f); break;
-            case 62: ffp_material_common((GLenum)cmd->i0, (GLenum)cmd->i1, cmd->f); break;
-            case 63: glColorMaterial((GLenum)cmd->i0, (GLenum)cmd->i1); break;
-            case 64: glShadeModel((GLenum)cmd->i0); break;
-            case 65: ffp_texenv_common((GLenum)cmd->i0, (GLenum)cmd->i1, cmd->f); break;
-            case 66: ffp_texgen_common((GLenum)cmd->i0, (GLenum)cmd->i1, cmd->f); break;
-            case 67: glAlphaFunc((GLenum)cmd->i0, cmd->f[0]); break;
-            case 68: ffp_fog_common((GLenum)cmd->i0, cmd->f); break;
-            case 69: { GLdouble eq[4]; eq[0] = cmd->f[0]; eq[1] = cmd->f[1]; eq[2] = cmd->f[2]; eq[3] = cmd->f[3]; glClipPlane((GLenum)cmd->i0, eq); break; }
-            case 70: glActiveTexture((GLenum)cmd->i0); break;
-            case 71: glClientActiveTexture((GLenum)cmd->i0); break;
-            case 80: glCallList((GLuint)cmd->i0); break;
-            case 81: glPushMatrix(); break;
-            case 82: glPopMatrix(); break;
-            default: break;
-        }
+        ffp_exec_cmd(c, &dl->cmds[i]);
     }
     c->recording = saved;
+    c->record_execute = saved_exec;
+    c->record_list = saved_list;
 }
 
 void glCallList(GLuint list) {
@@ -3117,24 +3556,148 @@ void glCallList(GLuint list) {
 }
 
 void glCallLists(GLsizei n, GLenum type, const GLvoid* lists) {
+    ffp_context_t* c = FFP;
+    GLuint base = c ? c->list_base : 0;
     int i;
     for (i = 0; i < n; i++) {
         GLuint id;
         switch (type) {
-            case GL_BYTE: id = ((const GLbyte*)lists)[i]; break;
+            case GL_BYTE: id = (GLuint)((const GLbyte*)lists)[i]; break;
             case GL_UNSIGNED_BYTE: id = ((const GLubyte*)lists)[i]; break;
-            case GL_SHORT: id = ((const GLshort*)lists)[i]; break;
+            case GL_SHORT: id = (GLuint)((const GLshort*)lists)[i]; break;
             case GL_UNSIGNED_SHORT: id = ((const GLushort*)lists)[i]; break;
-            case GL_INT: id = ((const GLint*)lists)[i]; break;
+            case GL_INT: id = (GLuint)((const GLint*)lists)[i]; break;
             case GL_UNSIGNED_INT: id = ((const GLuint*)lists)[i]; break;
             case GL_FLOAT: id = (GLuint)((const GLfloat*)lists)[i]; break;
             default: id = 0; break;
         }
-        glCallList(id);
+        glCallList(base + id);
     }
 }
 
-void glListBase(GLuint base) { (void)base; }
+void glListBase(GLuint base) {
+    ffp_context_t* c = FFP;
+    if (!c) return;
+    if (c->recording) { ffp_record(c, 76, (int)base, 0, 0, NULL, 0); return; }
+    c->list_base = base;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Light / material / texgen queries                                         */
+/* ------------------------------------------------------------------------- */
+
+void glGetLightfv(GLenum light, GLenum pname, GLfloat* params) {
+    ffp_context_t* c = FFP;
+    int i;
+    if (!c || !params) return;
+    i = (int)light - GL_LIGHT0;
+    if (i < 0 || i >= FFP_MAX_LIGHTS) return;
+    switch (pname) {
+        case GL_AMBIENT: memcpy(params, c->state.light.ambient[i], sizeof(float) * 4); break;
+        case GL_DIFFUSE: memcpy(params, c->state.light.diffuse[i], sizeof(float) * 4); break;
+        case GL_SPECULAR: memcpy(params, c->state.light.specular[i], sizeof(float) * 4); break;
+        case GL_POSITION: memcpy(params, c->state.light.position[i], sizeof(float) * 4); break;
+        case GL_SPOT_DIRECTION: memcpy(params, c->state.light.spot_dir[i], sizeof(float) * 3); break;
+        case GL_SPOT_EXPONENT: params[0] = c->state.light.spot_exp[i]; break;
+        case GL_SPOT_CUTOFF: {
+            float cs = ffp_clampf(c->state.light.spot_cos[i], -1.0f, 1.0f);
+            params[0] = acosf(cs) * (180.0f / FFP_PI);
+            break;
+        }
+        case GL_CONSTANT_ATTENUATION: params[0] = c->state.light.atten[i][0]; break;
+        case GL_LINEAR_ATTENUATION: params[0] = c->state.light.atten[i][1]; break;
+        case GL_QUADRATIC_ATTENUATION: params[0] = c->state.light.atten[i][2]; break;
+        default: break;
+    }
+}
+
+void glGetLightiv(GLenum light, GLenum pname, GLint* params) {
+    GLfloat tmp[4] = { 0, 0, 0, 0 };
+    int n = ffp_light_param_count(pname);
+    glGetLightfv(light, pname, tmp);
+    if (pname == GL_SPOT_CUTOFF || pname == GL_SPOT_EXPONENT ||
+        pname == GL_CONSTANT_ATTENUATION || pname == GL_LINEAR_ATTENUATION ||
+        pname == GL_QUADRATIC_ATTENUATION)
+        n = 1;
+    for (int i = 0; i < n; i++) params[i] = (GLint)tmp[i];
+}
+
+void glGetMaterialfv(GLenum face, GLenum pname, GLfloat* params) {
+    ffp_context_t* c = FFP;
+    const ffp_material_t* m;
+    if (!c || !params) return;
+    if (face == GL_BACK) m = &c->state.material_back;
+    else if (face == GL_FRONT || face == GL_FRONT_AND_BACK) m = &c->state.material_front;
+    else return;
+    switch (pname) {
+        case GL_AMBIENT: memcpy(params, m->ambient, sizeof(float) * 4); break;
+        case GL_DIFFUSE: memcpy(params, m->diffuse, sizeof(float) * 4); break;
+        case GL_SPECULAR: memcpy(params, m->specular, sizeof(float) * 4); break;
+        case GL_EMISSION: memcpy(params, m->emission, sizeof(float) * 4); break;
+        case GL_SHININESS: params[0] = m->shininess; break;
+        default: break;
+    }
+}
+
+void glGetMaterialiv(GLenum face, GLenum pname, GLint* params) {
+    GLfloat tmp[4] = { 0, 0, 0, 0 };
+    int n = (pname == GL_SHININESS) ? 1 : 4;
+    glGetMaterialfv(face, pname, tmp);
+    for (int i = 0; i < n; i++) params[i] = (GLint)tmp[i];
+}
+
+static GLenum ffp_texgen_mode_to_enum(int mode) {
+    switch (mode) {
+        case 1: return GL_OBJECT_LINEAR;
+        case 2: return GL_EYE_LINEAR;
+        case 3: return GL_SPHERE_MAP;
+        case 4: return GL_REFLECTION_MAP;
+        case 5: return GL_NORMAL_MAP;
+        default: return GL_EYE_LINEAR;
+    }
+}
+
+static int ffp_texgen_comp(GLenum coord) {
+    if (coord == GL_S) return 0;
+    if (coord == GL_T) return 1;
+    if (coord == GL_R) return 2;
+    if (coord == GL_Q) return 3;
+    return -1;
+}
+
+void glGetTexGenfv(GLenum coord, GLenum pname, GLfloat* params) {
+    ffp_context_t* c = FFP;
+    int comp, u;
+    if (!c || !params) return;
+    comp = ffp_texgen_comp(coord);
+    if (comp < 0) return;
+    u = ffp_active_unit(c);
+    if (pname == GL_TEXTURE_GEN_MODE) params[0] = (GLfloat)ffp_texgen_mode_to_enum(c->state.tex.gen_mode[comp][u]);
+    else if (pname == GL_OBJECT_PLANE) memcpy(params, c->state.tex.gen_object[comp][u], sizeof(float) * 4);
+    else if (pname == GL_EYE_PLANE) memcpy(params, c->state.tex.gen_eye[comp][u], sizeof(float) * 4);
+}
+
+void glGetTexGeniv(GLenum coord, GLenum pname, GLint* params) {
+    ffp_context_t* c = FFP;
+    int comp, u;
+    if (!c || !params) return;
+    comp = ffp_texgen_comp(coord);
+    if (comp < 0) return;
+    u = ffp_active_unit(c);
+    if (pname == GL_TEXTURE_GEN_MODE) params[0] = (GLint)ffp_texgen_mode_to_enum(c->state.tex.gen_mode[comp][u]);
+    else if (pname == GL_OBJECT_PLANE) {
+        for (int i = 0; i < 4; i++) params[i] = (GLint)c->state.tex.gen_object[comp][u][i];
+    } else if (pname == GL_EYE_PLANE) {
+        for (int i = 0; i < 4; i++) params[i] = (GLint)c->state.tex.gen_eye[comp][u][i];
+    }
+}
+
+void glGetTexGendv(GLenum coord, GLenum pname, GLdouble* params) {
+    GLfloat tmp[4] = { 0, 0, 0, 0 };
+    glGetTexGenfv(coord, pname, tmp);
+    int n = (pname == GL_OBJECT_PLANE || pname == GL_EYE_PLANE) ? 4 : 1;
+    for (int i = 0; i < n; i++) params[i] = (GLdouble)tmp[i];
+}
 
 /* ------------------------------------------------------------------------- */
 /* Misc                                                                      */

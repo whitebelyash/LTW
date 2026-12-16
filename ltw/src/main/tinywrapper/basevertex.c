@@ -8,6 +8,7 @@
 #include "proc.h"
 #include "egl.h"
 #include "main.h"
+#include "ffp.h"
 
 typedef struct {
     GLuint count;
@@ -51,6 +52,7 @@ static void restore_state(GLuint element_buffer) {
 
 void glDrawElementsBaseVertex(GLenum mode, GLsizei count, GLenum type, const void *indices, GLint basevertex) {
     if(!current_context) return;
+    if(ffp_handle_draw_elements_base_vertex(mode, count, type, indices, basevertex)) return;
     if(current_context->drawelementsbasevertex != NULL) {
         current_context->drawelementsbasevertex(mode, count, type, indices, basevertex);
         return;
@@ -90,6 +92,13 @@ void glMultiDrawElementsBaseVertex(GLenum mode,
                                    GLsizei drawcount,
                                    const GLint *basevertex) {
     if(!current_context) return;
+    if(ffp_draw_active()) {
+        for(GLsizei i = 0; i < drawcount; i++) {
+            if(count[i] > 0)
+                ffp_handle_draw_elements_base_vertex(mode, count[i], type, indices[i], basevertex[i]);
+        }
+        return;
+    }
     if(current_context->drawelementsbasevertex != NULL) {
         for(GLsizei i = 0; i < drawcount; i++) {
             current_context->drawelementsbasevertex(mode, count[i], type, indices[i], basevertex[i]);

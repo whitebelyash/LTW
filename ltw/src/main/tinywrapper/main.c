@@ -327,6 +327,7 @@ const GLubyte* glGetString(GLenum name) {
     if(!current_context) return NULL;
     switch(name) {
         case GL_VERSION:
+            if(ffp_compat_enabled()) return (const GLubyte*)ffp_get_version_string();
             if(!gl_version) {
                 asprintf(&gl_version, GL_VERSION_STRING, gl_major, gl_minor);
             }
@@ -450,10 +451,10 @@ void glGetIntegerv(GLenum pname, GLint* data) {
     if(ffp_handle_getintegerv(pname, data)) return;
     switch (pname) {
         case GL_MAJOR_VERSION:
-            *data = (GLint) gl_major;
+            *data = ffp_compat_enabled() ? 2 : (GLint) gl_major;
             return;
         case GL_MINOR_VERSION:
-            *data = (GLint) gl_minor;
+            *data = ffp_compat_enabled() ? 1 : (GLint) gl_minor;
             return;
         case GL_NUM_EXTENSIONS:
             es3_functions.glGetIntegerv(pname, data);
@@ -472,7 +473,7 @@ void glGetIntegerv(GLenum pname, GLint* data) {
             return;
 		case GL_CONTEXT_PROFILE_MASK:
 			// LTW is always core profile, unless compatibility is requested
-			*data = (GLint)ffp_get_profile_mask();
+			*data = ffp_compat_enabled() ? (GLint)ffp_get_profile_mask() : GL_CONTEXT_CORE_PROFILE_BIT;
 			return;
         default:
             es3_functions.glGetIntegerv(pname, data);

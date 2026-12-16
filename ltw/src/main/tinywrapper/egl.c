@@ -112,7 +112,8 @@ void fin_extra_extensions(context_t* context, int length) {
 void build_extension_string(context_t* context) {
     int length;
     init_extra_extensions(context, &length);
-    add_extra_extension(context, &length, "GL_ARB_compatibility");
+    if (ffp_compat_enabled())
+        add_extra_extension(context, &length, "GL_ARB_compatibility");
     if(context->buffer_storage) {
         if(!env_istrue("LTW_HIDE_BUFFER_STORAGE"))
             add_extra_extension(context, &length, "GL_ARB_buffer_storage");

@@ -7,10 +7,21 @@
 #include <proc.h>
 #include <egl.h>
 #include "basevertex.h"
+#include "ffp.h"
+void glDrawArrays(GLenum mode, GLint first, GLsizei count);
+void glDrawElements(GLenum mode, GLsizei count, GLenum type, const void *indices);
+
 void glMultiDrawArrays( GLenum mode, GLint *first, GLsizei *count, GLsizei primcount )
 {
     // We'd need to merge each buffer attached to the VBO to properly achieve this. Nuh-uh. Aint no way im doin allat
     if(!current_context) return;
+    if(ffp_draw_active()) {
+        for (int i = 0; i < primcount; i++) {
+            if (count[i] > 0)
+                glDrawArrays(mode, first[i], count[i]);
+        }
+        return;
+    }
     for (int i = 0; i < primcount; i++) {
         if (count[i] > 0)
             es3_functions.glDrawArrays(mode, first[i], count[i]);
@@ -20,6 +31,13 @@ void glMultiDrawArrays( GLenum mode, GLint *first, GLsizei *count, GLsizei primc
 void glMultiDrawElements( GLenum mode, GLsizei *count, GLenum type, const void * const *indices, GLsizei primcount )
 {
     if(!current_context) return;
+    if(ffp_draw_active()) {
+        for (GLsizei i = 0; i < primcount; i++) {
+            if (count[i] > 0)
+                glDrawElements(mode, count[i], type, indices[i]);
+        }
+        return;
+    }
     GLint elementbuffer;
     es3_functions.glGetIntegerv(GL_ELEMENT_ARRAY_BUFFER_BINDING, &elementbuffer);
     es3_functions.glBindBuffer(GL_COPY_WRITE_BUFFER, current_context->multidraw_element_buffer);
