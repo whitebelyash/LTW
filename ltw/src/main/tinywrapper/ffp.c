@@ -302,6 +302,13 @@ typedef struct {
     GLuint buffer;       /* GL_ARRAY_BUFFER bound when ptr was supplied */
 } ffp_pointer_t;
 
+#define FFP_ARRAY_COUNT (5 + FFP_MAX_TEX)
+
+typedef struct {
+    ffp_pointer_t ptr[FFP_ARRAY_COUNT];
+    void* data[FFP_ARRAY_COUNT];
+} ffp_arraysnap_t;
+
 static void ffp_trace_ptr(const char* label, const void* ap) {
     const ffp_pointer_t* a = (const ffp_pointer_t*)ap;
     FFP_TRACE("LTW-FFP:   %-9s enabled=%d set=%d buffer=%u size=%d type=0x%04x stride=%d offset=%d\n",
@@ -422,6 +429,16 @@ typedef struct {
     GLenum begin_mode;
 } ffp_state_t;
 
+static ffp_pointer_t* ffp_state_array_slot(ffp_state_t* s, int kind) {
+    if (kind == 0) return &s->vertex_array;
+    if (kind == 1) return &s->normal_array;
+    if (kind == 2) return &s->color_array;
+    if (kind == 3) return &s->secondary_array;
+    if (kind == 4) return &s->fog_array;
+    if (kind >= 5 && kind < FFP_ARRAY_COUNT) return &s->texcoord_array[kind - 5];
+    return NULL;
+}
+
 typedef struct {
     float position[4];
     float normal[3];
@@ -434,7 +451,10 @@ typedef struct {
 /* Display list command. */
 typedef struct {
     int op;
-    int i0, i1, i2;
+    int i0, i1, i2, i3;
+    uintptr_t uptr;
+    GLuint buf;
+    void* snap;
     float f[16];
 } ffp_cmd_t;
 
@@ -444,6 +464,31 @@ typedef struct {
     int count;
     int capacity;
 } ffp_dlist_t;
+
+static void ffp_snap_free(ffp_arraysnap_t* snap) {
+    int i;
+    if (!snap) return;
+    for (i = 0; i < FFP_ARRAY_COUNT; i++) {
+        free(snap->data[i]);
+        snap->data[i] = NULL;
+    }
+}
+
+static void ffp_cmd_cleanup(ffp_cmd_t* cmd) {
+    if (cmd->op == 90 && cmd->snap) {
+        ffp_snap_free((ffp_arraysnap_t*)cmd->snap);
+        free(cmd->snap);
+        cmd->snap = NULL;
+    }
+}
+
+static void ffp_dlist_clear(ffp_dlist_t* dl) {
+    int i;
+    if (!dl) return;
+    for (i = 0; i < dl->count; i++) ffp_cmd_cleanup(&dl->cmds[i]);
+    free(dl->cmds);
+    memset(dl, 0, sizeof(*dl));
+}
 
 typedef struct {
     GLint modelView;
@@ -540,6 +585,8 @@ typedef struct {
     bool record_execute;
     int record_list;
     GLuint list_base;
+    ffp_pointer_t rec_arrays[FFP_ARRAY_COUNT];
+    int rec_client_active_texture;
 
     ffp_state_t* attrib_stack;
     int attrib_stack_top;
@@ -1379,7 +1426,7 @@ void ffp_context_free(void* ptr) {
     if (c->attrib_stack) free(c->attrib_stack);
     if (c->client_stack) free(c->client_stack);
     if (c->dlists) {
-        for (i = 0; i < c->dlists_capacity; i++) free(c->dlists[i].cmds);
+        for (i = 0; i < c->dlists_capacity; i++) ffp_dlist_clear(&c->dlists[i]);
         free(c->dlists);
     }
     free(c);
@@ -1400,15 +1447,23 @@ __attribute__((constructor)) void ffp_constructor(void) {
 
 static void ffp_exec_cmd(ffp_context_t* c, const ffp_cmd_t* cmd);
 
-static void ffp_record(ffp_context_t* c, int op, int i0, int i1, int i2, const float* f, int nf) {
+static void ffp_record_full(ffp_context_t* c, int op, int i0, int i1, int i2, int i3,
+                            uintptr_t uptr, GLuint buf, void* snap,
+                            const float* f, int nf) {
     ffp_dlist_t* dl;
     ffp_cmd_t* cmd;
-    if (!c || !c->recording || c->record_list < 0) return;
+    if (!c || !c->recording || c->record_list < 0) {
+        if (snap) { ffp_snap_free((ffp_arraysnap_t*)snap); free(snap); }
+        return;
+    }
     if (c->record_list >= c->dlists_capacity) {
         int newcap = c->dlists_capacity ? c->dlists_capacity * 2 : 64;
         while (c->record_list >= newcap) newcap *= 2;
         ffp_dlist_t* nd = realloc(c->dlists, sizeof(ffp_dlist_t) * newcap);
-        if (!nd) return;
+        if (!nd) {
+            if (snap) { ffp_snap_free((ffp_arraysnap_t*)snap); free(snap); }
+            return;
+        }
         memset(nd + c->dlists_capacity, 0, sizeof(ffp_dlist_t) * (newcap - c->dlists_capacity));
         c->dlists = nd;
         c->dlists_capacity = newcap;
@@ -1418,7 +1473,10 @@ static void ffp_record(ffp_context_t* c, int op, int i0, int i1, int i2, const f
     if (dl->count >= dl->capacity) {
         int newcap = dl->capacity ? dl->capacity * 2 : 32;
         ffp_cmd_t* nc = realloc(dl->cmds, sizeof(ffp_cmd_t) * newcap);
-        if (!nc) return;
+        if (!nc) {
+            if (snap) { ffp_snap_free((ffp_arraysnap_t*)snap); free(snap); }
+            return;
+        }
         dl->cmds = nc;
         dl->capacity = newcap;
     }
@@ -1428,6 +1486,10 @@ static void ffp_record(ffp_context_t* c, int op, int i0, int i1, int i2, const f
     cmd->i0 = i0;
     cmd->i1 = i1;
     cmd->i2 = i2;
+    cmd->i3 = i3;
+    cmd->uptr = uptr;
+    cmd->buf = buf;
+    cmd->snap = snap;
     if (nf > 16) nf = 16;
     if (f) memcpy(cmd->f, f, sizeof(float) * nf);
     if (c->record_execute) {
@@ -1439,6 +1501,10 @@ static void ffp_record(ffp_context_t* c, int op, int i0, int i1, int i2, const f
         c->recording = saved_recording;
         c->record_list = saved_list;
     }
+}
+
+static void ffp_record(ffp_context_t* c, int op, int i0, int i1, int i2, const float* f, int nf) {
+    ffp_record_full(c, op, i0, i1, i2, 0, 0, 0, NULL, f, nf);
 }
 
 static void ffp_replay(ffp_context_t* c, int list);
@@ -2644,7 +2710,11 @@ void glClientActiveTexture(GLenum texture) {
     ffp_context_t* c = ffp_ensure();
     if (!c) return;
     FFP_MARK(c);
-    if (c->recording) { ffp_record(c, 71, (int)texture, 0, 0, NULL, 0); return; }
+    if (c->recording) {
+        c->rec_client_active_texture = texture;
+        ffp_record(c, 71, (int)texture, 0, 0, NULL, 0);
+        return;
+    }
     c->state.client_active_texture = texture;
 }
 
@@ -2660,33 +2730,53 @@ static void ffp_set_pointer(ffp_pointer_t* a, GLint size, GLenum type, GLsizei s
     a->set = (a->buffer != 0) || (ptr != NULL);
 }
 
+static void ffp_record_pointer(ffp_context_t* c, int kind, GLint size, GLenum type,
+                               GLsizei stride, const void* ptr) {
+    ffp_pointer_t* a = &c->rec_arrays[kind];
+    a->size = size; a->type = type;
+    a->stride = stride; a->ptr = ptr;
+    a->buffer = current_context ? current_context->bound_buffers[0] : 0;
+    a->set = (a->buffer != 0) || (ptr != NULL);
+    ffp_record_full(c, 3, kind, size, (int)type, stride, (uintptr_t)ptr, a->buffer, NULL, NULL, 0);
+}
+
 void glVertexPointer(GLint size, GLenum type, GLsizei stride, const GLvoid* pointer) {
     ffp_context_t* c = ffp_ensure();
     if (!c) return;
+    FFP_MARK(c);
+    if (c->recording) { ffp_record_pointer(c, 0, size, type, stride, pointer); return; }
     ffp_set_pointer(&c->state.vertex_array, size, type, stride, pointer);
     ffp_apply_arrays(c);
 }
 void glNormalPointer(GLenum type, GLsizei stride, const GLvoid* pointer) {
     ffp_context_t* c = ffp_ensure();
     if (!c) return;
+    FFP_MARK(c);
+    if (c->recording) { ffp_record_pointer(c, 1, 3, type, stride, pointer); return; }
     ffp_set_pointer(&c->state.normal_array, 3, type, stride, pointer);
     ffp_apply_arrays(c);
 }
 void glColorPointer(GLint size, GLenum type, GLsizei stride, const GLvoid* pointer) {
     ffp_context_t* c = ffp_ensure();
     if (!c) return;
+    FFP_MARK(c);
+    if (c->recording) { ffp_record_pointer(c, 2, size, type, stride, pointer); return; }
     ffp_set_pointer(&c->state.color_array, size, type, stride, pointer);
     ffp_apply_arrays(c);
 }
 void glSecondaryColorPointer(GLint size, GLenum type, GLsizei stride, const GLvoid* pointer) {
     ffp_context_t* c = ffp_ensure();
     if (!c) return;
+    FFP_MARK(c);
+    if (c->recording) { ffp_record_pointer(c, 3, size, type, stride, pointer); return; }
     ffp_set_pointer(&c->state.secondary_array, size, type, stride, pointer);
     ffp_apply_arrays(c);
 }
 void glFogCoordPointer(GLenum type, GLsizei stride, const GLvoid* pointer) {
     ffp_context_t* c = ffp_ensure();
     if (!c) return;
+    FFP_MARK(c);
+    if (c->recording) { ffp_record_pointer(c, 4, 1, type, stride, pointer); return; }
     ffp_set_pointer(&c->state.fog_array, 1, type, stride, pointer);
     ffp_apply_arrays(c);
 }
@@ -2694,6 +2784,13 @@ void glTexCoordPointer(GLint size, GLenum type, GLsizei stride, const GLvoid* po
     ffp_context_t* c = ffp_ensure();
     int u;
     if (!c) return;
+    FFP_MARK(c);
+    if (c->recording) {
+        u = c->rec_client_active_texture - GL_TEXTURE0;
+        if (u < 0 || u >= FFP_MAX_TEX) u = 0;
+        ffp_record_pointer(c, 5 + u, size, type, stride, pointer);
+        return;
+    }
     u = c->state.client_active_texture - GL_TEXTURE0;
     if (u < 0 || u >= FFP_MAX_TEX) u = 0;
     ffp_set_pointer(&c->state.texcoord_array[u], size, type, stride, pointer);
@@ -2720,10 +2817,32 @@ static void ffp_set_client_array_enabled(int which, bool enabled) {
     ffp_apply_arrays(c);
 }
 
+static int ffp_client_array_kind(ffp_context_t* c, GLenum array, bool recording) {
+    switch (array) {
+        case GL_VERTEX_ARRAY: return 0;
+        case GL_NORMAL_ARRAY: return 1;
+        case GL_COLOR_ARRAY: return 2;
+        case GL_SECONDARY_COLOR_ARRAY: return 3;
+        case GL_FOG_COORD_ARRAY: return 4;
+        case GL_TEXTURE_COORD_ARRAY: {
+            int u = ((recording ? c->rec_client_active_texture : c->state.client_active_texture) - GL_TEXTURE0);
+            if (u < 0 || u >= FFP_MAX_TEX) u = 0;
+            return 5 + u;
+        }
+        default: return -1;
+    }
+}
+
 void glEnableClientState(GLenum array) {
     ffp_context_t* c = ffp_ensure();
     if (!c) return;
-    if (c->recording) { ffp_record(c, 2, (int)array, 1, 0, NULL, 0); return; }
+    FFP_MARK(c);
+    if (c->recording) {
+        int kind = ffp_client_array_kind(c, array, true);
+        if (kind >= 0) c->rec_arrays[kind].enabled = true;
+        ffp_record(c, 2, (int)array, 1, 0, NULL, 0);
+        return;
+    }
     switch (array) {
         case GL_VERTEX_ARRAY: ffp_set_client_array_enabled(0, true); break;
         case GL_NORMAL_ARRAY: ffp_set_client_array_enabled(1, true); break;
@@ -2738,7 +2857,13 @@ void glEnableClientState(GLenum array) {
 void glDisableClientState(GLenum array) {
     ffp_context_t* c = FFP;
     if (!c) return;
-    if (c->recording) { ffp_record(c, 2, (int)array, 0, 0, NULL, 0); return; }
+    FFP_MARK(c);
+    if (c->recording) {
+        int kind = ffp_client_array_kind(c, array, true);
+        if (kind >= 0) c->rec_arrays[kind].enabled = false;
+        ffp_record(c, 2, (int)array, 0, 0, NULL, 0);
+        return;
+    }
     switch (array) {
         case GL_VERTEX_ARRAY: ffp_set_client_array_enabled(0, false); break;
         case GL_NORMAL_ARRAY: ffp_set_client_array_enabled(1, false); break;
@@ -2773,6 +2898,79 @@ void glGetPointerv(GLenum pname, void** params) {
 /* Draw API                                                                  */
 /* ------------------------------------------------------------------------- */
 
+static bool ffp_snapshot_array(const ffp_pointer_t* a, GLint first, GLsizei count,
+                               ffp_pointer_t* out, void** data_out) {
+    int comps, elem_size;
+    size_t stride, total, offset;
+    void* copy;
+    *out = *a;
+    *data_out = NULL;
+    if (!a->enabled || !a->set || count <= 0) return true;
+    if (first < 0) return false;
+    comps = a->size > 0 ? a->size : 1;
+    elem_size = ffp_type_size(a->type) * comps;
+    if (elem_size <= 0) return false;
+    stride = a->stride ? (size_t)a->stride : (size_t)elem_size;
+    if (stride < (size_t)elem_size) return false;
+    total = (size_t)(count - 1) * stride + (size_t)elem_size;
+    copy = malloc(total ? total : 1);
+    if (!copy) return false;
+    if (a->buffer == 0) {
+        const unsigned char* src = (const unsigned char*)a->ptr;
+        if (!src) { free(copy); return false; }
+        memcpy(copy, src + (size_t)first * stride, total);
+    } else {
+        GLint prev = current_context ? (GLint)current_context->bound_buffers[0] : 0;
+        GLint size = 0;
+        const unsigned char* map = NULL;
+        offset = (size_t)(uintptr_t)a->ptr + (size_t)first * stride;
+        es3_functions.glBindBuffer(GL_ARRAY_BUFFER, a->buffer);
+        es3_functions.glGetBufferParameteriv(GL_ARRAY_BUFFER, GL_BUFFER_SIZE, &size);
+        if (size > 0) map = es3_functions.glMapBufferRange(GL_ARRAY_BUFFER, 0, size, GL_MAP_READ_BIT);
+        if (map && offset + total <= (size_t)size) memcpy(copy, map + offset, total);
+        else { free(copy); copy = NULL; }
+        if (map) es3_functions.glUnmapBuffer(GL_ARRAY_BUFFER);
+        if ((GLuint)prev != a->buffer) es3_functions.glBindBuffer(GL_ARRAY_BUFFER, (GLuint)prev);
+        if (!copy) return false;
+    }
+    out->ptr = copy;
+    out->buffer = 0;
+    *data_out = copy;
+    return true;
+}
+
+static ffp_arraysnap_t* ffp_capture_arrays(ffp_context_t* c, GLint first, GLsizei count) {
+    ffp_arraysnap_t* snap = calloc(1, sizeof(*snap));
+    int i;
+    if (!snap) return NULL;
+    for (i = 0; i < FFP_ARRAY_COUNT; i++) {
+        if (!ffp_snapshot_array(&c->rec_arrays[i], first, count, &snap->ptr[i], &snap->data[i])) {
+            snap->ptr[i] = c->rec_arrays[i];
+            snap->ptr[i].enabled = false;
+            snap->ptr[i].set = false;
+            snap->data[i] = NULL;
+        }
+    }
+    return snap;
+}
+
+static void ffp_replay_snap_draw(ffp_context_t* c, const ffp_arraysnap_t* snap, GLenum mode, GLsizei count) {
+    ffp_pointer_t saved[FFP_ARRAY_COUNT];
+    int i;
+    if (!snap || count <= 0) return;
+    for (i = 0; i < FFP_ARRAY_COUNT; i++) saved[i] = *ffp_state_array_slot(&c->state, i);
+    for (i = 0; i < FFP_ARRAY_COUNT; i++) *ffp_state_array_slot(&c->state, i) = snap->ptr[i];
+    ffp_draw_count++;
+    ffp_entry = "displaylist";
+    ffp_entry_mode = mode;
+    ffp_entry_count = count;
+    ffp_begin_draw(c);
+    if (c->program != 0) ffp_issue(mode, count, false, 0, NULL, 0, 0);
+    ffp_end_draw();
+    for (i = 0; i < FFP_ARRAY_COUNT; i++) *ffp_state_array_slot(&c->state, i) = saved[i];
+    ffp_apply_arrays(c);
+}
+
 void glDrawArrays(GLenum mode, GLint first, GLsizei count) {
     ffp_context_t* c = FFP;
     ffp_draw_count++;
@@ -2796,6 +2994,11 @@ void glDrawArrays(GLenum mode, GLint first, GLsizei count) {
                       c->state.texture[0][0], c->state.texture[0][5],
                       c->state.texture[0][10], c->state.texture[0][15]);
         FFP_TRACE("\n");
+    }
+    if (c && c->recording) {
+        ffp_arraysnap_t* snap = ffp_capture_arrays(c, first, count);
+        ffp_record_full(c, 90, (int)mode, (int)count, 0, 0, 0, 0, snap, NULL, 0);
+        return;
     }
     if (!c || !c->ff_in_use) {
         es3_functions.glDrawArrays(mode, first, count);
@@ -3436,8 +3639,7 @@ void glDeleteLists(GLuint list, GLsizei range) {
     for (i = 0; i < range; i++) {
         int id = (int)list + i;
         if (id >= 0 && id < c->dlists_capacity) {
-            free(c->dlists[id].cmds);
-            memset(&c->dlists[id], 0, sizeof(ffp_dlist_t));
+            ffp_dlist_clear(&c->dlists[id]);
         }
     }
 }
@@ -3462,10 +3664,15 @@ void glNewList(GLuint list, GLenum mode) {
         c->dlists = nd;
         c->dlists_capacity = newcap;
     }
-    free(c->dlists[id].cmds);
-    memset(&c->dlists[id], 0, sizeof(ffp_dlist_t));
+    ffp_dlist_clear(&c->dlists[id]);
     c->dlists[id].used = true;
     c->dlists[id].count = 0;
+    {
+        int i;
+        for (i = 0; i < FFP_ARRAY_COUNT; i++)
+            c->rec_arrays[i] = *ffp_state_array_slot(&c->state, i);
+        c->rec_client_active_texture = c->state.client_active_texture;
+    }
     c->recording = true;
     c->record_execute = (mode == GL_COMPILE_AND_EXECUTE);
     c->record_list = id;
@@ -3483,6 +3690,20 @@ static void ffp_exec_cmd(ffp_context_t* c, const ffp_cmd_t* cmd) {
     switch (cmd->op) {
         case 1: ffp_handle_enable((GLenum)cmd->i0, (GLboolean)cmd->f[0]); break;
         case 2: if (cmd->i1) glEnableClientState((GLenum)cmd->i0); else glDisableClientState((GLenum)cmd->i0); break;
+        case 3: {
+            ffp_pointer_t* a = ffp_state_array_slot(&c->state, cmd->i0);
+            if (a) {
+                a->size = cmd->i1;
+                a->type = (GLenum)cmd->i2;
+                a->stride = cmd->i3;
+                a->ptr = (const void*)cmd->uptr;
+                a->buffer = cmd->buf;
+                a->set = (a->buffer != 0) || (a->ptr != NULL);
+                ffp_apply_arrays(c);
+            }
+            break;
+        }
+        case 90: ffp_replay_snap_draw(c, (const ffp_arraysnap_t*)cmd->snap, (GLenum)cmd->i0, cmd->i1); break;
         case 10: glMatrixMode((GLenum)cmd->i0); break;
         case 11: glLoadIdentity(); break;
         case 12: glLoadMatrixf(cmd->f); break;

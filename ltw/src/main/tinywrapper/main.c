@@ -204,12 +204,24 @@ INTERNAL bool filter_params_float(GLenum target, GLenum pname, GLfloat param) {
     }
     return true;
 }
+static bool is_texture_wrap_pname(GLenum pname) {
+    return pname == GL_TEXTURE_WRAP_S || pname == GL_TEXTURE_WRAP_T || pname == GL_TEXTURE_WRAP_R;
+}
+
+static GLint translate_texture_param(GLenum pname, GLint param) {
+    if(is_texture_wrap_pname(pname) && (param == GL_CLAMP || param == GL_CLAMP_TO_BORDER))
+        return GL_CLAMP_TO_EDGE;
+    return param;
+}
+
 void glTexParameterf( 	GLenum target,
                          GLenum pname,
                          GLfloat param) {
     if(!current_context) return;
     if(!filter_params_integer(target, pname, (GLint) param)) return;
     if(!filter_params_float(target, pname, param)) return;
+    if(is_texture_wrap_pname(pname))
+        param = (GLfloat)translate_texture_param(pname, (GLint)param);
     es3_functions.glTexParameterf(target, pname, param);
 }
 void glTexParameteri( 	GLenum target,
@@ -218,7 +230,8 @@ void glTexParameteri( 	GLenum target,
     if(!current_context) return;
     if(!filter_params_integer(target, pname, param)) return;
     if(!filter_params_float(target, pname, (GLfloat)param)) return;
-    swizzle_process_swizzle_param(target, pname, &param);
+    param = translate_texture_param(pname, param);
+    swizzle_process_swizzle_param(target, pname, (const GLenum*)&param);
     es3_functions.glTexParameteri(target, pname, param);
 }
 
@@ -228,6 +241,11 @@ void glTexParameterfv( 	GLenum target,
     if(!current_context) return;
     if(!filter_params_integer(target, pname, (GLint)*params)) return;
     if(!filter_params_float(target, pname, *params)) return;
+    if(is_texture_wrap_pname(pname)) {
+        GLfloat param = (GLfloat)translate_texture_param(pname, (GLint)*params);
+        es3_functions.glTexParameterfv(target, pname, &param);
+        return;
+    }
     es3_functions.glTexParameterfv(target, pname, params);
 }
 void glTexParameteriv( 	GLenum target,
@@ -236,7 +254,12 @@ void glTexParameteriv( 	GLenum target,
     if(!current_context) return;
     if(!filter_params_integer(target, pname, *params)) return;
     if(!filter_params_float(target, pname, (GLfloat)*params)) return;
-    swizzle_process_swizzle_param(target, pname, params);
+    if(is_texture_wrap_pname(pname)) {
+        GLint param = translate_texture_param(pname, *params);
+        es3_functions.glTexParameteriv(target, pname, &param);
+        return;
+    }
+    swizzle_process_swizzle_param(target, pname, (const GLenum*)params);
     es3_functions.glTexParameteriv(target, pname, params);
 }
 static bool trigger_gltexparameteri = false;
