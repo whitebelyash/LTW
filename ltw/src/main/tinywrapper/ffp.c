@@ -485,8 +485,10 @@ static void ffp_cmd_cleanup(ffp_cmd_t* cmd) {
 static void ffp_dlist_clear(ffp_dlist_t* dl) {
     int i;
     if (!dl) return;
-    for (i = 0; i < dl->count; i++) ffp_cmd_cleanup(&dl->cmds[i]);
-    free(dl->cmds);
+    if (dl->cmds) {
+        for (i = 0; i < dl->count; i++) ffp_cmd_cleanup(&dl->cmds[i]);
+        free(dl->cmds);
+    }
     memset(dl, 0, sizeof(*dl));
 }
 
@@ -3646,14 +3648,14 @@ void glDeleteLists(GLuint list, GLsizei range) {
 
 GLboolean glIsList(GLuint list) {
     ffp_context_t* c = FFP;
-    if (!c || (int)list >= c->dlists_capacity) return GL_FALSE;
+    if (!c || (int)list < 0 || (int)list >= c->dlists_capacity) return GL_FALSE;
     return c->dlists[list].used ? GL_TRUE : GL_FALSE;
 }
 
 void glNewList(GLuint list, GLenum mode) {
     ffp_context_t* c = ffp_ensure();
     int id = (int)list;
-    if (!c) return;
+    if (!c || id <= 0) return;
     FFP_MARK(c);
     if (id >= c->dlists_capacity) {
         int newcap = c->dlists_capacity ? c->dlists_capacity * 2 : 64;
