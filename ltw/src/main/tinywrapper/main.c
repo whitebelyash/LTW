@@ -350,13 +350,11 @@ const GLubyte* glGetString(GLenum name) {
     if(!current_context) return NULL;
     switch(name) {
         case GL_VERSION:
-            if(ffp_compat_enabled()) return (const GLubyte*)ffp_get_version_string();
             if(!gl_version) {
                 asprintf(&gl_version, GL_VERSION_STRING, gl_major, gl_minor);
             }
             return (const GLubyte*)gl_version;
         case GL_SHADING_LANGUAGE_VERSION:
-            if(ffp_compat_enabled()) return (const GLubyte*)ffp_get_shading_language_string();
             return (const GLubyte*)"4.60 LTW";
         case GL_VENDOR:
             return (const GLubyte*)"MojoLauncher";
@@ -421,6 +419,10 @@ INTERNAL GLenum get_base_buffer_enum(int buffer_index) {
 void glBindBuffer(GLenum buffer, GLuint name) {
     if(!current_context) return;
     es3_functions.glBindBuffer(buffer, name);
+    if(buffer == GL_ELEMENT_ARRAY_BUFFER) {
+        current_context->bound_element_buffer = name;
+        return;
+    }
     int buffer_index = get_buffer_index(buffer);
     if(buffer_index == -1) return;
     current_context->bound_buffers[buffer_index] = name;
@@ -467,6 +469,7 @@ void glUseProgram(GLuint program) {
     if(!current_context) return;
     es3_functions.glUseProgram(program);
     current_context->program = program;
+    current_context->gl_program = program;
 }
 
 void glGetIntegerv(GLenum pname, GLint* data) {
@@ -474,10 +477,10 @@ void glGetIntegerv(GLenum pname, GLint* data) {
     if(ffp_handle_getintegerv(pname, data)) return;
     switch (pname) {
         case GL_MAJOR_VERSION:
-            *data = ffp_compat_enabled() ? 2 : (GLint) gl_major;
+            *data = (GLint) gl_major;
             return;
         case GL_MINOR_VERSION:
-            *data = ffp_compat_enabled() ? 1 : (GLint) gl_minor;
+            *data = (GLint) gl_minor;
             return;
         case GL_NUM_EXTENSIONS:
             es3_functions.glGetIntegerv(pname, data);
@@ -494,10 +497,14 @@ void glGetIntegerv(GLenum pname, GLint* data) {
             // You literally just can't enable robustness or debugging in GLFW
             *data = GL_CONTEXT_FLAG_FORWARD_COMPATIBLE_BIT;
             return;
-		case GL_CONTEXT_PROFILE_MASK:
-			// LTW is always core profile, unless compatibility is requested
-			*data = ffp_compat_enabled() ? (GLint)ffp_get_profile_mask() : GL_CONTEXT_CORE_PROFILE_BIT;
-			return;
+        case GL_CONTEXT_PROFILE_MASK:
+            // Report the profile like a desktop driver: compatibility when
+            // requested, core otherwise. The fixed-function entry points are
+            // available in both.
+            *data = current_context->compat_profile
+                    ? GL_CONTEXT_COMPATIBILITY_PROFILE_BIT
+                    : GL_CONTEXT_CORE_PROFILE_BIT;
+            return;
         default:
             es3_functions.glGetIntegerv(pname, data);
     }

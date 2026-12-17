@@ -71,6 +71,7 @@ typedef struct {
     void* ffp;
     bool context_rdy;
     bool es31, es32, buffer_storage, buffer_texture_ext, multidraw_indirect, timer_query, base_instance;
+    bool compat_profile;
     GLint shader_version;
     basevertex_renderer_t basevertex;
     PFNGLDRAWELEMENTSBASEVERTEXPROC drawelementsbasevertex;
@@ -85,7 +86,9 @@ typedef struct {
     int proxy_width, proxy_height, proxy_intformat, maxTextureSize;
     GLint max_drawbuffers;
     GLuint bound_buffers[MAX_BOUND_BUFFERS];
+    GLuint bound_element_buffer;
     GLuint program;
+    GLuint gl_program;
     GLuint draw_framebuffer;
     GLuint read_framebuffer;
     char* extensions_string;

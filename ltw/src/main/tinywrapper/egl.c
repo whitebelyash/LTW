@@ -112,8 +112,9 @@ void fin_extra_extensions(context_t* context, int length) {
 void build_extension_string(context_t* context) {
     int length;
     init_extra_extensions(context, &length);
-    if (ffp_compat_enabled())
-        add_extra_extension(context, &length, "GL_ARB_compatibility");
+    add_extra_extension(context, &length, "GL_ARB_compatibility");
+    add_extra_extension(context, &length, "GL_ARB_multitexture");
+    add_extra_extension(context, &length, "GL_EXT_texture_env_add");
     if(context->buffer_storage) {
         if(!env_istrue("LTW_HIDE_BUFFER_STORAGE"))
             add_extra_extension(context, &length, "GL_ARB_buffer_storage");
@@ -148,11 +149,6 @@ void build_extension_string(context_t* context) {
         add_extra_extension(context, &length, "GL_ARB_compute_shader");
     }
     // More extensions are possible, but will need way more wraps and tracking.
-    if (ffp_compat_enabled()) {
-        // Advertise the fixed-function era extensions we emulate.
-        add_extra_extension(context, &length, "GL_ARB_multitexture");
-        add_extra_extension(context, &length, "GL_EXT_texture_env_add");
-    }
     fin_extra_extensions(context, length);
 }
 
@@ -244,6 +240,22 @@ static void init_incontext(context_t* tw_context) {
     ffp_context_init(tw_context);
 }
 
+#ifndef EGL_CONTEXT_OPENGL_PROFILE_MASK_KHR
+#define EGL_CONTEXT_OPENGL_PROFILE_MASK_KHR 0x30FD
+#define EGL_CONTEXT_OPENGL_CORE_PROFILE_BIT_KHR 0x00000001
+#define EGL_CONTEXT_OPENGL_COMPATIBILITY_PROFILE_BIT_KHR 0x00000002
+#endif
+
+static bool requested_compat_profile(const EGLint *attrib_list) {
+    if(attrib_list == NULL) return false;
+    for(int i = 0; attrib_list[i] != EGL_NONE; i += 2) {
+        if(attrib_list[i] == EGL_CONTEXT_OPENGL_PROFILE_MASK_KHR) {
+            return (attrib_list[i + 1] & EGL_CONTEXT_OPENGL_COMPATIBILITY_PROFILE_BIT_KHR) != 0;
+        }
+    }
+    return false;
+}
+
 EGLContext eglCreateContext(EGLDisplay dpy, EGLConfig config, EGLContext share_context, const EGLint *attrib_list) {
     EGLContext phys_context = host_eglCreateContext(dpy, config, share_context, attrib_list);
     if(phys_context == EGL_NO_CONTEXT) return phys_context;
@@ -253,6 +265,7 @@ EGLContext eglCreateContext(EGLDisplay dpy, EGLConfig config, EGLContext share_c
         host_eglDestroyContext(dpy, phys_context);
         return EGL_NO_CONTEXT;
     }
+    tw_context->compat_profile = requested_compat_profile(attrib_list);
     unordered_map_put(context_map, phys_context, tw_context);
     return phys_context;
 }

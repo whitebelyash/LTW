@@ -59,7 +59,8 @@ void glMultiDrawElements( GLenum mode, GLsizei *count, GLenum type, const void *
     }
     es3_functions.glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, current_context->multidraw_element_buffer);
     es3_functions.glDrawElements(mode, total, type, 0);
-    if(elementbuffer != 0) es3_functions.glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, elementbuffer);
+    es3_functions.glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, (GLuint)elementbuffer);
+    current_context->bound_element_buffer = (GLuint)elementbuffer;
 
 }
 

@@ -1,5 +1,5 @@
 /**
- * Fixed-function pipeline (compatibility) emulation for the OpenGL ES wrapper.
+ * Fixed-function pipeline emulation for the OpenGL ES wrapper.
  * Created for LTW.
  * For use under LGPL-3.0
  */
@@ -9,9 +9,6 @@
 
 #include <stdbool.h>
 #include <GLES3/gl3.h>
-
-/* Returns true when the wrapper is running in a fixed-function compatibility mode. */
-bool ffp_compat_enabled(void);
 
 /* Called from egl.c when the context is initialized. */
 void ffp_context_init(void* context);
@@ -38,10 +35,5 @@ bool ffp_draw_active(void);
 /* Intercepts glDrawElementsBaseVertex while fixed-function state is active.
  * Returns true when the draw was handled. */
 bool ffp_handle_draw_elements_base_vertex(GLenum mode, GLsizei count, GLenum type, const void* indices, GLint basevertex);
-
-/* Fills the version/vendor strings used when compatibility mode is active. */
-const char* ffp_get_version_string(void);
-const char* ffp_get_shading_language_string(void);
-GLenum ffp_get_profile_mask(void);
 
 #endif //POJAVLAUNCHER_FFP_H

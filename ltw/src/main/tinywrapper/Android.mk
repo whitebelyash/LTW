@@ -405,7 +405,15 @@ LOCAL_SRC_FILES := \
     multidraw.c \
     vertexattrib.c \
     swizzle.c \
-    ffp.c \
+    ffp_trace.c \
+    ffp_math.c \
+    ffp_shader.c \
+    ffp_core.c \
+    ffp_matrix.c \
+    ffp_arrays.c \
+    ffp_draw.c \
+    ffp_lighting.c \
+    ffp_display_list.c \
     license_notice.c \
     env.c \
     vgpu_shaderconv/shaderconv.c \
