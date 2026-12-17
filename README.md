@@ -1,22 +1,60 @@
-## Large Thin Wrapper
+# Large Thin Wrapper
 A thin OpenGL core-to-OpenGL ES wrapper, primarily intended for running Minecraft.
 
-# Building
+## Building
+
+### Android
+
 `./gradlew :ltw:assembleRelease`
 
 After completion, an AAR with native libraries will be available in `ltw/build/outputs/aar/ltw-release.aar`
 
-# Fixed-function / compatibility mode
-Besides the usual core-profile translation this wrapper can emulate the OpenGL
-1.x/2.0 fixed-function pipeline so that classic desktop GL applications run on
-top of the GLES3 backend. Set the environment variable `LTW_COMPAT=1` to make the
-context report a 2.1 compatibility profile (`GL_VERSION`, `GL_CONTEXT_PROFILE_MASK`,
-`GL_SHADING_LANGUAGE_VERSION`). The fixed-function entry points are implemented
-regardless of that flag, so an application that ignores the reported version and
-calls them directly still works.
+### Linux
+```
+cd ltw/src/main/tinywrapper
+cmake -S . -B build
+cmake --build build
+```
 
-Emulated features include immediate mode (`glBegin`/`glEnd`), client vertex
-arrays, the matrix stacks, per-vertex lighting and materials, fog, alpha test,
-texture environment/coordinate generation for up to four texture units, clip
-planes and display lists. It is a pragmatic subset intended to get GL1.0/2.0
-applications drawing, not a bit-exact implementation.
+`libltw.so` will be available in the `build` directory.
+
+### macOS/iOS
+
+Not supported yet fully. See the `feat/darwin` branch.
+
+### Windows
+
+Unsupported and no plans for now, though, it's possible in theory.
+
+## Usage
+
+LTW wraps the system (or user-specified, see the `LIBGL_EGL` env variable) EGL library and intercepts `eglGetProcAddress`. The application must use this function provider to resolve OpenGL functions.  
+In this case you can just load `libltw.so` instead of `libEGL.so`.
+
+LTW does not support context wrapping yet, so you must create an OpenGL ES context. Then it's possible to use Core profile functions as usual.
+
+GLX or WGL are not supported.
+
+#### Environment variables
+
+LTW has few environment variables to control the behaviour:
+
+* `LIBGL_EGL` - Allows specifying EGL library to use. For e.g. `LIBGL_EGL=libEGL_angle.so` allows using ANGLE instead of the system driver given it's present in the linker path.
+* `LIBGL_NOERROR` - Silences glGetError(). This makes possible to workaround some errors coming from the non-conformant OpenGL implementation. Off by default
+* `LTW_DEBUG` - Enables OpenGL debug output. Off by default.
+* `MESA_GL_VERSION_OVERRIDE` - overrides exposed OpenGL version (3.3 by default). Does not automatically give higher API functions, but allows to bypass some trivial checks. Has the same variable name as Mesa to simplify things.
+* `LTW_COHERENT_DYNAMIC_STORAGE` - Forces dynamic storage buffers to be coherent. On by default.
+* `LTW_NEVER_FLUSH_BUFFERS` - Forces skipping explicit buffer flushes. On by default.
+* `LTW_HIDE_BUFFER_STORAGE` - Hides the `GL_ARB_buffer_storage` extension. Off by default.
+* `LTW_ENABLE_TIMER_QUERY` - enables fake timer queries if the host does not support `GL_EXT_disjoint_timer_query`. Off by default.
+* `LTW_SHADERCONV_CHECKNAN` - Forces `glsl_optimizer` to print NaN checks in converted shaders. This may fix issues with some shaderpacks with the cost of worse performance. Off by default.
+
+### Linux/macOS/iOS
+
+One needs to patch SDL/GLFW (for now) to force GLES context, resolve all EGL functions through `eglGetProcAddress` and load LTW library instead of the system EGL. This isn't difficult, however, no instructions will be provided for now.
+
+### Android
+
+Use any MC Android launcher using `pojavexec` or MojoLauncher that has LTW built-in.  
+
+Keep note LTW is intended for MojoLauncher usage and may not behave well in other environments. No support will be provided in this case unless really needed.

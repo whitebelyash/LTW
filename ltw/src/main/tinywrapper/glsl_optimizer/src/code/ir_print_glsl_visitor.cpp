@@ -9,8 +9,77 @@
 #include "../util/hash_table.h"
 #include "../util/u_string.h"
 #include "../compiler/glsl/ast.h"
+#include "../compiler/glsl/builtin_functions.h"
+#include "../compiler/glsl/ir_hierarchical_visitor.h"
 
 const char* const precision[] = { "", "highp ", "mediump ", "lowp " };
+const char* const interp[] = { "", "smooth ", "flat ", "noperspective ", "EXPLICIT ", "COLOR " };
+
+enum {
+	IMAGE_ACCESS_READ = 1u << 0,
+	IMAGE_ACCESS_WRITE = 1u << 1
+};
+
+// Get image access flag based on intrinsics
+static unsigned get_image_intrinsics_access(ir_intrinsic_id id) {
+	switch(id) {
+		case ir_intrinsic_image_load:
+		case ir_intrinsic_image_sparse_load:
+		case ir_intrinsic_image_size:
+		case ir_intrinsic_image_samples:
+			return IMAGE_ACCESS_READ;
+		case ir_intrinsic_image_store:
+			return IMAGE_ACCESS_WRITE;
+		case ir_intrinsic_image_atomic_add:
+		case ir_intrinsic_image_atomic_and:
+		case ir_intrinsic_image_atomic_or:
+		case ir_intrinsic_image_atomic_xor:
+		case ir_intrinsic_image_atomic_min:
+		case ir_intrinsic_image_atomic_max:
+		case ir_intrinsic_image_atomic_exchange:
+		case ir_intrinsic_image_atomic_comp_swap:
+		case ir_intrinsic_image_atomic_inc_wrap:
+		case ir_intrinsic_image_atomic_dec_wrap:
+			return IMAGE_ACCESS_READ | IMAGE_ACCESS_WRITE;
+		default: return 0;
+		// We can probably handle more intrinsics? Is it really needed?
+	}
+}
+
+static inline unsigned get_image_access_flags(hash_table* table, ir_variable* v) {
+	hash_entry* entry = _mesa_hash_table_search(table, v);
+	return entry ? (unsigned)(uintptr_t)entry->data : 0;
+}
+
+static inline pipe_format r32_image_format(const glsl_type* type){
+	switch(type->sampled_type) {
+		case GLSL_TYPE_FLOAT: return PIPE_FORMAT_R32_FLOAT;
+		case GLSL_TYPE_INT: return PIPE_FORMAT_R32_SINT;
+		case GLSL_TYPE_UINT: return PIPE_FORMAT_R32_UINT;
+		default: return PIPE_FORMAT_NONE;
+	}
+}
+
+static inline bool is_r32_format(pipe_format f) {
+	return f == PIPE_FORMAT_R32_SINT || f == PIPE_FORMAT_R32_UINT || f == PIPE_FORMAT_R32_FLOAT;
+}
+
+// Absolute hell on earth
+class image_access_visitor : public ir_hierarchical_visitor {
+private:
+	hash_table* table;
+public:
+	image_access_visitor(hash_table* table) : table(table) {};
+	ir_visitor_status visit_enter(ir_call* call) override {
+		if(!call || !call->callee) return visit_continue;
+		unsigned access = get_image_intrinsics_access(call->callee->intrinsic_id);
+		if(!access) return visit_continue;
+		ir_rvalue* r_param = call->actual_parameters.is_empty() ? nullptr : static_cast<ir_rvalue*>(call->actual_parameters.get_head());
+		ir_variable* v = r_param ? r_param->variable_referenced() : nullptr;
+		if(v) _mesa_hash_table_insert(table, v, (void*)(uintptr_t)(get_image_access_flags(table, v) | access));
+		return visit_continue;
+	}
+};
 
 struct ga_entry : public exec_node
 {
@@ -28,11 +97,13 @@ IR_TO_GLSL::global_print_tracker::global_print_tracker()
 	var_counter = 0;
 	var_hash = _mesa_pointer_hash_table_create(NULL);
 	main_function_done = false;
+	image_access = _mesa_pointer_hash_table_create(NULL); // or we can use mem_ctx
 }
 
 IR_TO_GLSL::global_print_tracker::~global_print_tracker()
 {
 	_mesa_hash_table_destroy(var_hash, NULL);
+	_mesa_hash_table_destroy(image_access, NULL);
 	ralloc_free(mem_ctx);
 }
 
@@ -261,6 +332,12 @@ char * IR_TO_GLSL::Convert(
             if(ir->ir_type != ir_type_variable) continue;
             auto* var = (ir_variable*)ir;
 
+            // prevent uniform var colliding with builtin names
+            if(var->name && var->data.mode == ir_var_uniform && !is_gl_identifier(var->name) &&
+               _mesa_glsl_has_builtin_function(const_cast<_mesa_glsl_parse_state*>(state), var->name)) {
+                var->name = ralloc_asprintf(ralloc_parent(var), "ltw_%s", var->name);
+            }
+
             const char* type = var->type->name;
             if(type != nullptr) {
                 // Check for buffer texture samplers. Need to enable (and/or set precision) for them
@@ -304,21 +381,21 @@ char * IR_TO_GLSL::Convert(
                        "precision %2$s sampler2DShadow;\n"
                        "precision %2$s sampler2DArray;\n"
                        "precision %2$s sampler2DArrayShadow;\n"
-                       "precision %1$s isampler2D;\n"
-                       "precision %1$s isampler3D;\n"
-                       "precision %1$s isamplerCube;\n"
-                       "precision %1$s isampler2DArray;\n"
-                       "precision %1$s usampler2D;\n"
-                       "precision %1$s usampler3D;\n"
-                       "precision %1$s usamplerCube;\n"
-                       "precision %1$s usampler2DArray;\n", "lowp", sampler2d_precision);
+					   "precision %3$s isampler2D;\n"
+                       "precision %3$s isampler3D;\n"
+                       "precision %3$s isamplerCube;\n"
+                       "precision %3$s isampler2DArray;\n"
+                       "precision %3$s usampler2D;\n"
+                       "precision %3$s usampler3D;\n"
+                       "precision %3$s usamplerCube;\n"
+                       "precision %3$s usampler2DArray;\n", "lowp", sampler2d_precision, "highp");
             if(uses_buffer_sampler) {
                 res.append("precision %1$s samplerBuffer;\n"
-                           "precision %1$s isamplerBuffer;\n"
-                           "precision %1$s usamplerBuffer;\n"
+                           "precision %2$s isamplerBuffer;\n"
+                           "precision %2$s usamplerBuffer;\n"
                            "precision %1$s imageBuffer;\n"
-                           "precision %1$s iimageBuffer;\n"
-                           "precision %1$s uimageBuffer;\n", "lowp");
+                           "precision %2$s iimageBuffer;\n"
+                           "precision %2$s uimageBuffer;\n", "lowp", "highp");
             }
         }
 
@@ -358,8 +435,38 @@ char * IR_TO_GLSL::Convert(
 
 	global_print_tracker global;
     global.enable_nan_check = shader_nan_check;
+	// Analyze current instructions for image qualifiers
+	// TODO: do only if ESSL?
+	image_access_visitor visitor(global.image_access);
+	visitor.run(instructions);
 	int uses_texlod_impl = 0;
 	int uses_texlodproj_impl = 0;
+
+    foreach_in_list(ir_instruction, ir, instructions)
+    {
+        if(ir->ir_type == ir_type_function)
+        {
+            IR_TO_GLSL v(res, &global, state);
+            v.mode = 0;
+            ir_function* func = (ir_function*)ir;
+            bool user_sig = false;
+            foreach_in_list(ir_function_signature, sig, &func->signatures)
+            {
+                if (!sig->is_builtin()) {
+                    user_sig = true;
+                    break;
+                }
+            }
+            if(!user_sig || strcmp(func->name, "main") == 0) continue;
+            foreach_in_list(ir_function_signature, sig, &func->signatures)
+            {
+                if(sig->is_builtin() || !sig->is_defined) continue;
+                v.print_function_header(sig);
+                res.append(");\n");
+            }
+        }
+    }
+
 	loop_state* ls = analyze_loop_variables(instructions);
 	if (ls)
 	{
@@ -463,7 +570,6 @@ IR_TO_GLSL::print_var_name(ir_variable* v)
 {
 	hash_entry* entry = _mesa_hash_table_search(global->var_hash, v);
     long id;
-
 
 	if (entry)
 	{
@@ -593,16 +699,26 @@ static const char* image_load_store_format(pipe_format format) {
 }
 void IR_TO_GLSL::print_generic_layout_block(ir_variable* ir) {
     auto &data = ir->data;
-    // Maybe pick better formats? Not sure yet
-    if (data.image_format == 0 && ir->type->is_image()) {
-        switch(ir->type->sampled_type){
-            case GLSL_TYPE_FLOAT: data.image_format = PIPE_FORMAT_R32_FLOAT; break;
-            case GLSL_TYPE_INT: data.image_format = PIPE_FORMAT_R32_SINT; break;
-            case GLSL_TYPE_UINT: data.image_format = PIPE_FORMAT_R32_UINT; break;
-            default: return;
-        }
-    }
-    bool should_print = data.binding || data.explicit_location || data.explicit_component || data.image_format || ir->type->is_image();
+	const glsl_type* type = ir->type->without_array();
+	const bool is_image = type->is_image();
+	if(!data.image_format && is_image) {
+		data.image_format = r32_image_format(type);
+		if(data.image_format == PIPE_FORMAT_NONE) {
+			printf("LTW: unknown pipe format for glsl type %s\n", type->name);
+			return;
+		}
+	}
+	if(is_image && !data.memory_read_only && !data.memory_write_only && !is_r32_format(data.image_format)) {
+		unsigned access = get_image_access_flags(global->image_access, ir);
+		switch(access) {
+			case IMAGE_ACCESS_READ: data.memory_read_only = true; break;
+			case IMAGE_ACCESS_WRITE: data.memory_write_only = true; break;
+			// Forcing r32 format here. This won't until we handle the changed format and I'm not going to do that
+			// however, it makes emitted ESSL valid at least...
+			default: data.image_format = r32_image_format(type);
+		}
+	}
+    bool should_print = data.binding || data.explicit_location || data.explicit_component || data.image_format || is_image;
     if(!should_print) return;
     bool packed_stream = data.stream & (1u << 31);
     if(packed_stream) {
@@ -618,7 +734,7 @@ void IR_TO_GLSL::print_generic_layout_block(ir_variable* ir) {
         SEPARATE generated_source.append("binding=%i", data.binding);
     }
     if(data.explicit_location) {
-        const int binding_base = (this->state->stage == MESA_SHADER_VERTEX ? (int)VERT_ATTRIB_GENERIC0 : (int)FRAG_RESULT_DATA0);
+        int binding_base = get_binding_base(data);
         const int location = data.location - binding_base;
         SEPARATE generated_source.append("location=%i", location);
     }
@@ -640,6 +756,15 @@ void IR_TO_GLSL::print_generic_layout_block(ir_variable* ir) {
 #undef SEPARATE
 }
 
+int IR_TO_GLSL::get_binding_base(const ir_variable::ir_variable_data &data) const {
+    if(data.mode == ir_var_uniform) return 0;
+    switch(this->state->stage) {
+        case MESA_SHADER_VERTEX: return data.mode == ir_var_shader_in ? VERT_ATTRIB_GENERIC0 : VARYING_SLOT_VAR0;
+        case MESA_SHADER_FRAGMENT: return data.mode == ir_var_shader_out ? FRAG_RESULT_DATA0 : VARYING_SLOT_VAR0;
+        default: return data.patch ? VARYING_SLOT_PATCH0 : VARYING_SLOT_VAR0;
+    }
+}
+
 void
 IR_TO_GLSL::visit(ir_variable* ir)
 {
@@ -652,6 +777,20 @@ IR_TO_GLSL::visit(ir_variable* ir)
 		visit_uniform_block( ir );
 		return;
 	}
+
+    // keep invariant declaration for builtin variables
+    if (strstr(ir->name, "gl_") == ir->name)
+    {
+        generated_source.append("%s", (ir->data.invariant) ? "invariant " : "");
+        print_var_name(ir);
+        return;
+    }
+
+    // Should we also visit uniform and buffer interface blocks?
+    if(ir->is_interface_instance() && ir->get_interface_type() && (ir->data.mode == ir_var_shader_in || ir->data.mode == ir_var_shader_out)) {
+        visit_interface_block(ir);
+        return;
+    }
 
     if(!ir->data.explicit_location && ir->data.mode == ir_var_shader_out && this->state->stage == MESA_SHADER_FRAGMENT) {
         generated_source.append("/* LTW INSERT LOCATION ");
@@ -708,8 +847,7 @@ IR_TO_GLSL::visit(ir_variable* ir)
 	const char* const cent = (ir->data.centroid) ? "centroid " : "";
 	const char* const samp = (ir->data.sample) ? "sample " : "";
 	const char* const patc = (ir->data.patch) ? "patch " : "";
-	const char* const inv = (ir->data.invariant) ? "invariant " : "";
-	const char* const explicit_inv = (ir->data.explicit_invariant) ? "explicit_invariant " : "";
+	const char* const inv = (ir->data.invariant && ir->data.mode == ir_var_shader_out) ? "invariant " : "";
 	const char* const prec = (ir->data.precise) ? "precise " : "";
 	const char* const bindless = (ir->data.bindless) ? "bindless " : "";
 	const char* const bound = (ir->data.bound) ? "bound " : "";
@@ -724,24 +862,15 @@ IR_TO_GLSL::visit(ir_variable* ir)
 		{ "", "uniform ", "shader_storage", "shared ", "attribute ", "varying ", "in ", "out ", "inout ", "const_in ", "sys ", "" },
 		{ "", "uniform ", "shader_storage", "shared ", "varying ",   "out ",     "in ", "out ", "inout ", "const_in ", "sys ", "" }
 	};
-	const char* const interp[] = { "", "smooth ", "flat ", "noperspective ", "EXPLICIT ", "COLOR " };
 	STATIC_ASSERT(ARRAY_SIZE(interp) == INTERP_MODE_COUNT);
 
     // Qualcomm blob ignores image precision, but who cares about it?
-    if(ir->type->is_image() && ir->data.precision == GLSL_PRECISION_NONE)
+    if(ir->type->without_array() && ir->type->is_image() && ir->data.precision == GLSL_PRECISION_NONE)
         ir->data.precision = GLSL_PRECISION_MEDIUM; // maybe try highp/lowp...
-
-	// keep invariant declaration for builtin variables
-	if (strstr(ir->name, "gl_") == ir->name)
-	{
-		generated_source.append("%s", inv);
-		print_var_name(ir);
-		return;
-	}
 
 	generated_source.append("%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s",cent, bindless, bound,memory_read_only, memory_write_only,
 		memory_coherent, memory_volatile, memory_restrict,
-		samp, patc, inv, explicit_inv, prec, interp[ir->data.interpolation], mode[decormode][ir->data.mode],
+		samp, patc, inv, "", prec, interp[ir->data.interpolation], mode[decormode][ir->data.mode],
 		precision[ir->data.precision]);
 
 	print_type(generated_source, ir->type, false);
@@ -806,23 +935,7 @@ IR_TO_GLSL::visit(ir_function_signature* ir)
 {
 	_mesa_symbol_table_push_scope(symbols);
 
-	print_type(generated_source, ir->return_type, true);
-	generated_source.append(" %s(", ir->function_name());
-
-	if (!ir->parameters.is_empty())
-	{
-		previous_skipped = false;
-		bool first = true;
-		foreach_in_list(ir_variable, inst, &ir->parameters)
-		{
-			if (!first)
-				generated_source.append(", ");
-			indent();
-			inst->accept(this);
-			first = false;
-		}
-		indent();
-	}
+    print_function_header(ir);
 
 	if (ir->body.is_empty() && strcmp(ir->function()->name, "main") != 0)
 	{
@@ -2455,4 +2568,56 @@ void IR_TO_GLSL::visit_uniform_block(ir_variable *ir) {
 	{
 		generated_source.append( " %s", ir->name );
 	}
+}
+
+void IR_TO_GLSL::visit_interface_block(ir_variable *var) {
+    const glsl_type* itype = var->get_interface_type();
+    const char* storage = var->data.mode == ir_var_shader_in ? "in" : "out";
+    if(var->data.explicit_location || var->data.stream) {
+        generated_source.append("layout(");
+        if(var->data.explicit_location) {
+            const int location = var->data.location - get_binding_base(var->data);
+            generated_source.append("location=%i", location);
+        }
+        if(var->data.stream) generated_source.append("%sstream=%u", var->data.explicit_location ? "," : "", var->data.stream);
+        generated_source.append(")");
+    }
+    if(var->data.invariant) generated_source.append("invariant" );
+
+    generated_source.append("%s %s {\n", storage, itype->name);
+
+    for(unsigned int i = 0; i < itype->length; i++) {
+        const glsl_struct_field& field = itype->fields.structure[i];
+        generated_source.append(" %s%s%s%s%s ", interp[field.interpolation],
+                                field.centroid ? "centroid " : "",
+                                field.sample ? "sample " : "",
+                                field.patch ? "patch " : "",
+                                precision[field.precision]);
+        print_type(generated_source, field.type, false);
+        generated_source.append(" %s", field.name);
+        print_type_post(generated_source, field.type, false);
+        generated_source.append(";\n");
+    }
+    generated_source.append("} %s", var->name);
+    print_type_post(generated_source, var->type, false);
+}
+
+void IR_TO_GLSL::print_function_header(ir_function_signature *sig) {
+    print_type(generated_source, sig->return_type, true);
+    generated_source.append(" %s(", sig->function_name());
+
+    if (!sig->parameters.is_empty())
+    {
+        previous_skipped = false;
+        bool first = true;
+        foreach_in_list(ir_variable, inst, &sig->parameters)
+        {
+            if (!first)
+                generated_source.append(", ");
+            indent();
+            inst->accept(this);
+            first = false;
+        }
+        indent();
+    }
 }
